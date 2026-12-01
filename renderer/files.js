@@ -3,7 +3,7 @@
 // Раздел «Файлы» (SFTP, P2 #52): подключение к сохранённому серверу, листинг,
 // навигация по каталогам и модалка host key. Трансферы, прогресс и очередь —
 // #53: панель очереди и события живут в files-transfer.js; операции с
-// каталогами — #54 (кнопка «Новая папка» пока заглушка).
+// каталогами (#54) — модалки «Новая папка» и удаления в files-catalog.js.
 
 (function () {
   const bridge = window.api;
@@ -201,6 +201,23 @@
       downloadButton.disabled = !canDownload;
       downloadButton.title = canDownload ? 'Скачать выбранный файл' : 'Выберите файл для скачивания';
     }
+    // «Новая папка» работает в текущем каталоге соединения; «Удалить» — для
+    // выбранного файла или каталога. Симлинки в v1 не удаляются (§7.4), поэтому
+    // кнопка для них недоступна и объясняет это title.
+    const mkdirButton = $('[data-action="files-mkdir"]');
+    if (mkdirButton) {
+      mkdirButton.disabled = !connected;
+      mkdirButton.title = connected ? 'Создать папку в текущем каталоге' : 'Сначала подключитесь к серверу';
+    }
+    const deleteButton = $('[data-action="files-delete"]');
+    if (deleteButton) {
+      const canDelete = canDownload || (connected && !!selected && entryType(selected) === 'dir');
+      deleteButton.disabled = !canDelete;
+      if (!connected) deleteButton.title = 'Сначала подключитесь к серверу';
+      else if (!selected) deleteButton.title = 'Выберите файл или папку для удаления';
+      else if (entryType(selected) === 'symlink') deleteButton.title = 'Симлинки в v1 не удаляются';
+      else deleteButton.title = entryType(selected) === 'dir' ? 'Удалить пустую папку' : 'Удалить файл';
+    }
   }
 
   function headerRowHtml() {
@@ -318,6 +335,8 @@
     // Очередь принадлежит сессии: при её закрытии строки сбрасываются, а сами
     // трансферы отменяет main (sftpTransfer.cancelAll по sftp:session-closed).
     if (window.FilesTransfer) window.FilesTransfer.reset();
+    // Незавершённые модалки каталогов относились к этой сессии — закрываем.
+    if (window.FilesCatalog) window.FilesCatalog.reset();
     render();
   }
 
@@ -435,6 +454,20 @@
   function refreshDir() {
     if (filesState.status !== 'connected') return;
     void navigate(filesState.dir || filesState.home || POSIX_ROOT);
+  }
+
+  // После mkdir/rmdir/unlink листинг перечитывается, а выбор сбрасывается:
+  // удалённой строки больше нет, и содержимое каталога могло измениться.
+  async function refreshAfterCatalogChange() {
+    filesState.selectedName = '';
+    highlightSelection();
+    renderToolbar();
+    try {
+      await openDir(filesState.dir || filesState.home || POSIX_ROOT);
+    } catch (err) {
+      if (!filesState.sessionId) return;
+      toast(humanizeError(err), 'error');
+    }
   }
 
   // Трансферы: диалоги и очередь в main; рендер передаёт только sessionId и
@@ -602,6 +635,9 @@
     else if (action === 'files-toggle-hidden') toggleHidden();
     else if (action === 'files-upload') uploadFiles();
     else if (action === 'files-download') downloadSelected();
+    else if (action === 'files-mkdir' || action === 'files-delete') {
+      if (window.FilesCatalog) window.FilesCatalog.handleAction(action);
+    }
   }
 
   function onDocumentClick(e) {
@@ -691,6 +727,20 @@
         humanizeError,
         isSessionActive: (sessionId) => filesState.sessionId === sessionId,
         onUploadDone: refreshDir
+      });
+    }
+    // Операции с каталогами (#54): модалки «Новая папка»/удаления и их запросы.
+    if (window.FilesCatalog) {
+      window.FilesCatalog.init({
+        getSession: () => ({
+          sessionId: filesState.sessionId,
+          dir: filesState.dir,
+          status: filesState.status
+        }),
+        getSelected: selectedEntry,
+        displayName,
+        humanizeError,
+        onChanged: refreshAfterCatalogChange
       });
     }
     bridge.onSftpSessionClosed(onSessionClosed);
