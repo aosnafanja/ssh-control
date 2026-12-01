@@ -350,5 +350,5 @@
     renderList();
   }
 
-  window.FilesTransfer = { init, addTransfers, reset, upload, download, handleAction };
+  window.FilesTransfer = { init, reset, upload, download, handleAction };
 })();
