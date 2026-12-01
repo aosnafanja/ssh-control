@@ -3,7 +3,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 
-// RED: сервиса sftpAuth ещё нет — модуль появится в реализации #51 (ревью V4-Pro).
 const sftpAuth = require('../main/services/sftpAuth');
 
 const AGENT = '/private/tmp/ssh-agent.sock';

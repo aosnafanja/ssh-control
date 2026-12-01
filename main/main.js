@@ -62,24 +62,6 @@ function buildAppMenu() {
   ]));
 }
 
-// ---- SFTP ----
-// Сервер ищется в расшифрованном storage внутри main: serverId приходит из
-// рендера, но данные сервера (включая пароль) в рендер не возвращаются.
-function findServerForSftp(serverId) {
-  const data = storage.getData();
-  const servers = data && Array.isArray(data.servers) ? data.servers : [];
-  const server = servers.find((item) => item && String(item.id) === String(serverId));
-  if (!server) throw new Error('Сервер не найден');
-  return server;
-}
-
-// Пароль остаётся в main (передаётся только в ssh2); для ключа sftp.js получает
-// ssh-agent, а приватный ключ при необходимости читает сам в main.
-function buildSftpAuth(server) {
-  if (server.authMethod === 'password') return { password: server.password };
-  return { agent: process.env.SSH_AUTH_SOCK };
-}
-
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1240,
@@ -216,11 +198,8 @@ function registerIpc() {
   ipcMain.handle('term:resize', (_e, id, cols, rows) => terminal.resize(id, cols, rows));
   ipcMain.handle('term:kill', (_e, id) => terminal.kill(id));
 
-  // ---- SFTP (контракт PROMPT-SFTP §6.3; логика — в services/sftp.js) ----
-  ipcMain.handle('sftp:connect', (_e, payload) => {
-    const server = findServerForSftp(payload && payload.serverId);
-    return sftp.connectServer(server, buildSftpAuth(server));
-  });
+  // ---- SFTP (контракт PROMPT-SFTP §6.3; логика — в services/sftp*.js) ----
+  ipcMain.handle('sftp:connect', (_e, payload) => sftp.connectServerById(payload && payload.serverId));
   ipcMain.handle('sftp:disconnect', (_e, sessionId) => sftp.disconnect(sessionId));
   ipcMain.handle('sftp:list', (_e, sessionId, dir) => sftp.list(sessionId, dir));
   ipcMain.handle('sftp:mkdir', (_e, sessionId, dir, name) => sftp.mkdir(sessionId, dir, name));

@@ -13,6 +13,7 @@ const {
   formatKnownHostsLine
 } = require('./knownHosts');
 const { joinRemotePath, normalizeRemoteDir, formatEntry, sortEntries } = require('./sftpPath');
+const { resolveServer, buildAuth } = require('./sftpAuth');
 
 const DEFAULT_PORT = 22;
 const SESSION_ID_PREFIX = 'sftp_';
@@ -25,6 +26,9 @@ const HOST_KEY_DECISION_TIMEOUT_MS = 60 * 1000;
 const HOST_KEY_CACHE_SEPARATOR = '\u0000';
 
 const sessions = new Map();
+// Параллельные connect к одному serverId: второй детерминированно отклоняется,
+// чтобы не закрывать сессию/соединение первой попытки (§6.2 п.4).
+const pendingConnects = new Map();
 let seq = 0;
 let eventSink = null;
 let idleSweepTimer = null;
@@ -53,6 +57,14 @@ function validateServer(server) {
   return s;
 }
 
+// Порт из данных сервера: пусто — 22, иначе только целое 1..65535. Раньше
+// `-5`/`65536`/`abc` молча превращались в 22 или проходили в ssh2.
+function normalizePort(port) {
+  const value = port === undefined || port === null || port === '' ? DEFAULT_PORT : Number(port);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error('Некорректный порт');
+  return value;
+}
+
 /**
  * Чистая сборка конфига ssh2: без сети и без файловой системы.
  * @param {{host?: string, port?: number|string, user?: string, authMethod?: string, keyPath?: string}} server
@@ -65,7 +77,7 @@ function buildConnectConfig(server, auth) {
 
   const config = {
     host: String(s.host),
-    port: Number(s.port) || DEFAULT_PORT,
+    port: normalizePort(s.port),
     username: String(s.user),
     readyTimeout: SFTP_READY_TIMEOUT_MS,
     keepaliveInterval: SFTP_KEEPALIVE_INTERVAL_MS
@@ -534,15 +546,20 @@ function openClient(config, verifyHostKey) {
     // отключаем его, дедлайн ведёт armDeadline() (см. комментарий выше).
     config.readyTimeout = 0;
 
-    // verify оборачиваем: после решения (accept/trust/reject) сервер уже
-    // ответил, взводим дедлайн заново — ждём только аутентификацию.
+    // verify оборачиваем: ssh2 допускает синхронный вердикт (known_hosts/кэш)
+    // и отложенный (verify вызывается после решения пользователя). undefined —
+    // пауза на решение: дедлайн снят и будет взведён в колбэке verify на auth.
+    // Для синхронного true/false handshake продолжается/рушится сразу — дедлайн
+    // auth возвращаем здесь (при false fail() снимет его сам).
     config.hostVerifier = (key, verify) => {
       clearDeadline();
       try {
-        return verifyHostKey(key, (permitted) => {
+        const verdict = verifyHostKey(key, (permitted) => {
           armDeadline();
           verify(permitted);
         });
+        if (verdict !== undefined) armDeadline();
+        return verdict;
       } catch {
         // Любая ошибка проверки host key — fail-closed.
         return false;
@@ -598,12 +615,14 @@ function readHome(sftp) {
  */
 async function connect(server, auth) {
   const s = validateServer(server);
+  // Порт проверяется до чтения ключа/сети: невалидные данные не должны
+  // приводить к подсказкам ssh-add вместо понятной ошибки.
+  const port = normalizePort(s.port);
   // sessionId генерируется до handshake: событие sftp:host-key и канал
   // решения ссылаются на него, а модалка может появиться до ready.
   const sessionId = nextSessionId();
   const candidates = buildAuthCandidates(s, prepareCredentials(s, auth));
   const host = String(s.host);
-  const port = Number(s.port) || DEFAULT_PORT;
   const knownHosts = readKnownHosts();
   // Решение host key кэшируется только внутри одного connect(): при
   // fallback agent→privateKey модалка не показывается дважды (#49).
@@ -762,9 +781,21 @@ function disconnectServer(serverId) {
   return closed;
 }
 
+// Параллельный connect к тому же серверу отклоняется детерминированно: второй
+// запрос не подменяет и не закрывает сессию первого. Старая сессия этого
+// сервера закрывается перед подключением (§6.2 п.4).
 function connectServer(server, auth) {
-  disconnectServer(resolveServerId(server || {}));
-  return connect(server, auth);
+  const serverId = resolveServerId(server || {});
+  if (pendingConnects.has(serverId)) throw new Error('Подключение к серверу уже выполняется');
+  disconnectServer(serverId);
+  pendingConnects.set(serverId, true);
+  return connect(server, auth).finally(() => pendingConnects.delete(serverId));
+}
+
+// IPC-делегат sftp:connect: поиск сервера и auth — в sftpAuth (main.js тонкий).
+function connectServerById(serverId) {
+  const server = resolveServer(serverId);
+  return connectServer(server, buildAuth(server));
 }
 
 function killAll() {
@@ -859,6 +890,7 @@ module.exports = {
   applyHostKeyDecision,
   connect,
   connectServer,
+  connectServerById,
   disconnect,
   disconnectServer,
   killAll,
