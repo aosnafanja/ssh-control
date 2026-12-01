@@ -146,6 +146,7 @@ function render() {
   else if (state.view === 'aliases') renderAliases();
   else if (state.view === 'servers') renderServers();
   else if (state.view === 'snippets') renderSnippets();
+  else if (state.view === 'files' && window.Files) window.Files.render();
   else if (state.view === 'settings') renderSettings();
 }
 
