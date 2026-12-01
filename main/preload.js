@@ -46,6 +46,33 @@ contextBridge.exposeInMainWorld('api', {
   onTermData: (cb) => { ipcRenderer.on('term:data', (_e, id, data) => cb(id, data)); },
   onTermExit: (cb) => { ipcRenderer.on('term:exit', (_e, id, code) => cb(id, code)); },
 
+  // SFTP (PROMPT-SFTP §6.3): invoke-методы + подписки на события
+  sftpConnect: (serverId) => ipcRenderer.invoke('sftp:connect', { serverId }),
+  sftpDisconnect: (sessionId) => ipcRenderer.invoke('sftp:disconnect', sessionId),
+  sftpList: (sessionId, dir) => ipcRenderer.invoke('sftp:list', sessionId, dir),
+  sftpMkdir: (sessionId, dir, name) => ipcRenderer.invoke('sftp:mkdir', sessionId, dir, name),
+  sftpRmdir: (sessionId, dir, name) => ipcRenderer.invoke('sftp:rmdir', sessionId, dir, name),
+  sftpUnlink: (sessionId, dir, name) => ipcRenderer.invoke('sftp:unlink', sessionId, dir, name),
+  sftpHostKeyDecision: (sessionId, decision) =>
+    ipcRenderer.invoke('sftp:host-key-decision', sessionId, decision),
+  onSftpProgress: (cb) => {
+    ipcRenderer.on('sftp:progress', (_e, transferId, transferred, total) =>
+      cb(transferId, transferred, total));
+  },
+  onSftpTransferDone: (cb) => {
+    ipcRenderer.on('sftp:transfer-done', (_e, transferId, status, errorMessage) =>
+      cb(transferId, status, errorMessage));
+  },
+  onSftpSessionClosed: (cb) => {
+    ipcRenderer.on('sftp:session-closed', (_e, sessionId, reason) => cb(sessionId, reason));
+  },
+  onSftpHostKey: (cb) => {
+    ipcRenderer.on('sftp:host-key', (_e, sessionId, info) => cb(sessionId, info));
+  },
+  onSftpHostKeyWarning: (cb) => {
+    ipcRenderer.on('sftp:host-key-warning', (_e, sessionId, info) => cb(sessionId, info));
+  },
+
   // Edit-команды из главного меню (xterm не видит нативные copy/selectAll, #45)
   onEditCommand: (cb) => { ipcRenderer.on('edit:command', (_e, command, text) => cb(command, text)); },
 

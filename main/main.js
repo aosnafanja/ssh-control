@@ -9,6 +9,7 @@ const storage = require('./services/storage');
 const connect = require('./services/connect');
 const sshConfig = require('./services/sshConfig');
 const terminal = require('./services/terminal');
+const sftp = require('./services/sftp');
 const keysBackup = require('./services/keysBackup');
 
 let mainWindow = null;
@@ -61,6 +62,24 @@ function buildAppMenu() {
   ]));
 }
 
+// ---- SFTP ----
+// Сервер ищется в расшифрованном storage внутри main: serverId приходит из
+// рендера, но данные сервера (включая пароль) в рендер не возвращаются.
+function findServerForSftp(serverId) {
+  const data = storage.getData();
+  const servers = data && Array.isArray(data.servers) ? data.servers : [];
+  const server = servers.find((item) => item && String(item.id) === String(serverId));
+  if (!server) throw new Error('Сервер не найден');
+  return server;
+}
+
+// Пароль остаётся в main (передаётся только в ssh2); для ключа sftp.js получает
+// ssh-agent, а приватный ключ при необходимости читает сам в main.
+function buildSftpAuth(server) {
+  if (server.authMethod === 'password') return { password: server.password };
+  return { agent: process.env.SSH_AUTH_SOCK };
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1240,
@@ -83,6 +102,7 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   mainWindow.on('closed', () => {
     terminal.killAll();
+    sftp.killAll();
     mainWindow = null;
   });
 }
@@ -92,13 +112,21 @@ app.whenReady().then(() => {
   buildAppMenu();
   registerIpc();
   createWindow();
+  // События SFTP идут в созданное окно; проверка isDestroyed обязательна —
+  // событие может прийти на закрывающемся окне (host key, session-closed).
+  sftp.setEventSink((channel, ...args) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, ...args);
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
-app.on('before-quit', () => terminal.killAll());
+app.on('before-quit', () => {
+  terminal.killAll();
+  sftp.killAll();
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
@@ -187,6 +215,19 @@ function registerIpc() {
   ipcMain.handle('term:write', (_e, id, data) => terminal.write(id, data));
   ipcMain.handle('term:resize', (_e, id, cols, rows) => terminal.resize(id, cols, rows));
   ipcMain.handle('term:kill', (_e, id) => terminal.kill(id));
+
+  // ---- SFTP (контракт PROMPT-SFTP §6.3; логика — в services/sftp.js) ----
+  ipcMain.handle('sftp:connect', (_e, payload) => {
+    const server = findServerForSftp(payload && payload.serverId);
+    return sftp.connectServer(server, buildSftpAuth(server));
+  });
+  ipcMain.handle('sftp:disconnect', (_e, sessionId) => sftp.disconnect(sessionId));
+  ipcMain.handle('sftp:list', (_e, sessionId, dir) => sftp.list(sessionId, dir));
+  ipcMain.handle('sftp:mkdir', (_e, sessionId, dir, name) => sftp.mkdir(sessionId, dir, name));
+  ipcMain.handle('sftp:rmdir', (_e, sessionId, dir, name) => sftp.rmdir(sessionId, dir, name));
+  ipcMain.handle('sftp:unlink', (_e, sessionId, dir, name) => sftp.unlink(sessionId, dir, name));
+  ipcMain.handle('sftp:host-key-decision', (_e, sessionId, decision) =>
+    sftp.applyHostKeyDecision(sessionId, decision));
 
   // ---- Misc ----
   ipcMain.handle('app:home', () => os.homedir());
