@@ -51,3 +51,22 @@ test('sftp.disconnectServer: неизвестный serverId — 0, ошибки
   assert.strictEqual(sftp.disconnectServer('sv_missing'), 0);
   assert.strictEqual(sftp.disconnectServer(undefined), 0);
 });
+
+test('sftp.connectServer: параллельный connect к тому же серверу отклоняется', async () => {
+  // сервер без host: connect падает сразу, сеть не нужна; параллельный вызов
+  // должен получить детерминированный отказ, а не подменить/закрыть первую попытку.
+  const first = sftp.connectServer({}, {});
+  const firstResult = first.catch((err) => err);
+  let duplicate = null;
+  try {
+    const second = sftp.connectServer({}, {});
+    duplicate = await second;
+  } catch (err) {
+    duplicate = err;
+  }
+  assert.match(String(duplicate && duplicate.message), /Подключение к серверу уже выполняется/);
+  assert.match(String((await firstResult).message), /Не заполнен адрес сервера/);
+  // pending-подключение очищается в finally — следующий вызов снова доходит до сети.
+  const retry = await sftp.connectServer({}, {}).catch((err) => err);
+  assert.match(String(retry.message), /Не заполнен адрес сервера/);
+});
