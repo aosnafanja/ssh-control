@@ -11,15 +11,19 @@
 
   const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
   // Подсказки к ошибкам main: он отдаёт фиксированные тексты без серверных
-  // деталей, поэтому причину «занято/не пусто/нет прав» уточняем на клиенте.
+  // деталей, поэтому причину «занято/не пусто» уточняем на клиенте. Тексты
+  // отказов ниже — контракт mapSftpError (main/services/sftp.js).
+  const ACCESS_DENIED = 'Отказано в доступе';
+  const NOT_FOUND = 'Файл или папка не найдены';
   const MKDIR_HINT = 'Проверьте, что папки с таким именем ещё нет.';
   const RMDIR_HINT = 'Удалить можно только пустую папку и при наличии прав.';
 
   // Состоянием раздела владеет files.js: он передаёт геттеры и колбэк
   // обновления, модуль каталогов остаётся только UI операций.
   let helpers = {};
-  // Запрос mkdir/rmdir/unlink в полёте: защита от двойного клика и Enter.
-  let busy = false;
+  // Запрос mkdir/rmdir/unlink в полёте: защита от двойного клика/Enter и от
+  // второго параллельного запроса, если модалку закрыли до ответа main.
+  let inFlight = false;
 
   function sessionContext() {
     const getSession = typeof helpers.getSession === 'function' ? helpers.getSession : null;
@@ -54,9 +58,15 @@
     return '';
   }
 
-  function catalogError(err, hint) {
-    const message = humanize(err);
+  function withHint(message, hint) {
     return hint ? message + ' ' + hint : message;
+  }
+
+  // «Занятое имя» main отдаёт общим «Не удалось создать папку», поэтому
+  // подсказку добавляем только к неоднозначным ошибкам: у явного отказа прав
+  // или «не найдено» причина уже названа.
+  function mkdirHint(message) {
+    return message === ACCESS_DENIED || message === NOT_FOUND ? '' : MKDIR_HINT;
   }
 
   function showError(errorEl, message) {
@@ -82,7 +92,7 @@
   /* ---------- создание папки ---------- */
 
   function openMkdir(session) {
-    busy = false;
+    if (inFlight) return;
     const modal = openModal(`
       <h3 id="files-catalog-title">Новая папка</h3>
       <div class="detail-row">
@@ -121,7 +131,7 @@
   }
 
   async function submitMkdir(payload) {
-    if (busy) return;
+    if (inFlight) return;
     const { session, input, errorEl, submit, modal } = payload;
     const name = input ? input.value : '';
     const reason = nameError(name);
@@ -130,18 +140,19 @@
       if (input) input.focus();
       return;
     }
-    busy = true;
+    inFlight = true;
     setBusyDisabled([submit], true);
     if (errorEl) errorEl.textContent = '';
     try {
       await bridge.sftpMkdir(session.sessionId, session.dir, name);
     } catch (err) {
-      busy = false;
-      setBusyDisabled([submit], false);
-      showError(errorEl, catalogError(err, MKDIR_HINT));
+      const message = humanize(err);
+      showError(errorEl, withHint(message, mkdirHint(message)));
       return;
+    } finally {
+      inFlight = false;
+      setBusyDisabled([submit], false);
     }
-    busy = false;
     closeCatalogModal(modal);
     toastMessage(`Папка «${displayName(name)}» создана`);
     if (typeof helpers.onChanged === 'function') void helpers.onChanged();
@@ -150,6 +161,7 @@
   /* ---------- удаление файла / пустой папки ---------- */
 
   function openDelete(session) {
+    if (inFlight) return;
     const entry = typeof helpers.getSelected === 'function' ? helpers.getSelected() : null;
     if (!entry || typeof entry.name !== 'string' || !entry.name) return;
     const isDir = entry.type === 'dir';
@@ -157,7 +169,6 @@
       toastMessage('Симлинки в v1 не удаляются', 'error');
       return;
     }
-    busy = false;
     const modal = openModal(`
       <h3 id="files-catalog-title">Удалить ${isDir ? 'папку' : 'файл'}?</h3>
       <div class="detail-row">
@@ -184,23 +195,24 @@
   }
 
   async function submitDelete(payload) {
-    if (busy) return;
+    if (inFlight) return;
     const { session, entry, errorEl, submit, modal } = payload;
     const name = displayName(entry.name);
     const isDir = entry.type === 'dir';
-    busy = true;
+    inFlight = true;
     setBusyDisabled([submit], true);
     if (errorEl) errorEl.textContent = '';
     try {
       if (isDir) await bridge.sftpRmdir(session.sessionId, session.dir, entry.name);
       else await bridge.sftpUnlink(session.sessionId, session.dir, entry.name);
     } catch (err) {
-      busy = false;
-      setBusyDisabled([submit], false);
-      showError(errorEl, catalogError(err, isDir ? RMDIR_HINT : ''));
+      const message = humanize(err);
+      showError(errorEl, withHint(message, isDir ? RMDIR_HINT : ''));
       return;
+    } finally {
+      inFlight = false;
+      setBusyDisabled([submit], false);
     }
-    busy = false;
     closeCatalogModal(modal);
     toastMessage(isDir ? `Папка «${name}» удалена` : `Файл «${name}» удалён`);
     if (typeof helpers.onChanged === 'function') void helpers.onChanged();
@@ -216,8 +228,9 @@
   }
 
   // Сессия закрыта/сброшена: незавершённая модалка операций теряет смысл.
+  // inFlight не сбрасываем: запрос в main завершится отказом (сессии нет), и до
+  // этого второй параллельный запрос не запускаем.
   function reset() {
-    busy = false;
     const modal = document.querySelector(
       '.modal[data-kind="sftp-catalog-mkdir"], .modal[data-kind="sftp-catalog-delete"]'
     );

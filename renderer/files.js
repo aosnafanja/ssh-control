@@ -216,7 +216,7 @@
       if (!connected) deleteButton.title = 'Сначала подключитесь к серверу';
       else if (!selected) deleteButton.title = 'Выберите файл или папку для удаления';
       else if (entryType(selected) === 'symlink') deleteButton.title = 'Симлинки в v1 не удаляются';
-      else deleteButton.title = entryType(selected) === 'dir' ? 'Удалить пустую папку' : 'Удалить файл';
+      else deleteButton.title = entryType(selected) === 'dir' ? 'Удалить папку' : 'Удалить файл';
     }
   }
 
