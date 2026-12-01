@@ -609,7 +609,9 @@
       if (!state.data.settings) state.data.settings = {};
       state.data.settings.terminalTheme = val;
       applyThemeAll();
-      persist();
+      // data:save может быть заблокирован незащищёнными секретами (#37):
+      // не молчим о том, что тема не сохранилась.
+      persist().catch((err) => toast(err && err.message ? err.message : 'Не удалось сохранить', 'error'));
     });
 
     // Клавиатура на вкладках (Enter/Space)

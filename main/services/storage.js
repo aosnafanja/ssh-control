@@ -93,9 +93,10 @@ function isValidServerPassword(password) {
 
 /**
  * Чистая миграция legacy-паролей: servers[].password → secrets[serverId].
- * Возвращает новые данные, вход не мутирует. Записи без id (повреждённые
- * данные) не мигрируют: привязать секрет к серверу нечем, поле остаётся
- * только в памяти и продолжает блокировать plaintext-запись.
+ * Возвращает новые данные, вход не мутирует. Записи без id и записи с
+ * дублирующимся id не мигрируют: в первом случае секрет не к чему привязать,
+ * во втором для id уже сохранён другой пароль. Legacy-поле в обоих случаях
+ * остаётся только в памяти и продолжает блокировать plaintext-запись.
  * @param {object} source данные хранилища
  * @returns {{data: object, moved: number}}
  */
@@ -110,18 +111,21 @@ function migrateLegacySecrets(source) {
     if (!('password' in copy)) return copy;
     const id = serverKey(copy);
     const legacy = copy.password;
-    if (id && isValidServerPassword(legacy)) {
-      if (!isValidServerPassword(secrets[id])) {
-        secrets[id] = legacy;
-        moved += 1;
-      }
+    // Нет id — привязать секрет к серверу нечем: поле остаётся в памяти и
+    // блокирует plaintext-запись (штатным UI такая запись не создаётся).
+    if (!id) return copy;
+    if (!isValidServerPassword(legacy)) {
       delete copy.password;
-    } else if (!id) {
-      // нет id — миграция невозможна; поле не превращаем в открытый secrets
       return copy;
-    } else {
-      delete copy.password;
     }
+    // Дубликат server id: в secrets[id] уже лежит другой пароль. Legacy-поле
+    // второй записи оставляем как есть — секрет нельзя терять молча; оно
+    // поднимет unprotectedSecrets и заблокирует plaintext-запись, а после
+    // установки мастер-пароля сохранится внутри шифра.
+    if (isValidServerPassword(secrets[id])) return copy;
+    secrets[id] = legacy;
+    moved += 1;
+    delete copy.password;
     return copy;
   });
 
@@ -137,8 +141,8 @@ function hasStoredSecrets(source) {
 }
 
 // Plaintext-поле password в записи сервера — только повреждённые/старые данные,
-// которые не удалось мигрировать (нет id). Пишется лишь внутри шифра и только
-// до явного удаления секретов.
+// которые не удалось мигрировать (нет id или дубликат id). Пишется лишь внутри
+// шифра и только до явного удаления секретов; UI-путь для таких записей — позже.
 function hasLegacyPlaintextPassword(server) {
   return !!server && isValidServerPassword(server.password);
 }
@@ -265,16 +269,27 @@ function loadData() {
   return data;
 }
 
-// Миграция выполняется один раз при загрузке/разблокировке. Если шифрование
-// включено — сразу фиксируем её зашифрованной записью; если нет — держим
-// секреты в памяти и блокируем save до установки мастер-пароля/удаления.
+// Миграция выполняется один раз при загрузке/разблокировке. Переписываем
+// data.json только когда действительно перенесли секреты: уже мигрированный
+// блок secrets не должен менять mtime при каждом unlock. Если шифрование
+// выключено — держим секреты в памяти и блокируем save до установки
+// мастер-пароля/удаления.
 function applySecretMigration() {
   if (!data) return 0;
-  const hadSecrets = hasPlaintextSecrets(data);
   const result = migrateLegacySecrets(data);
   data = result.data;
   if (key) {
-    if (hadSecrets || result.moved > 0) writeData();
+    if (result.moved > 0) {
+      // Сбой записи (read-only диск) не должен ломать data:unlock: данные и
+      // ключ уже опубликованы согласованно, мигрированные секреты живут в
+      // памяти, а запись повторится при следующем save. На диске секрет
+      // остаётся внутри шифра — открытым текстом он не появляется.
+      try {
+        writeData();
+      } catch {
+        // миграция останется в памяти до следующего успешного сохранения
+      }
+    }
     unprotectedSecrets = false;
   } else {
     unprotectedSecrets = hasPlaintextSecrets(data);
@@ -311,8 +326,10 @@ function unlock(password) {
   } catch {
     return null;
   }
-  // Ключ и данные публикуются только после успешной расшифровки: ошибка
-  // миграции/записи не должна оставлять «полуразблокированное» состояние.
+  // Публикуем данные и ключ только после полностью проверенной расшифровки:
+  // при неверном пароле data/key остаются сброшенными и UI согласованно
+  // «заблокирован». Миграция секретов выполняется уже после публикации —
+  // сбой её записи не должен ломать unlock (см. applySecretMigration).
   data = decrypted;
   key = derived;
   saltHex = salt;

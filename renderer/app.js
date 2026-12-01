@@ -135,6 +135,12 @@ function warnAboutUnprotectedSecrets() {
   toast('Есть незащищённые пароли серверов — установите мастер-пароль в Настройках → Безопасность', 'error');
 }
 
+// changeDir/exportBackup копируют существующий data.json как есть: пока
+// незащищённые пароли не защищены мастер-паролем, копия тоже их содержит (#37).
+function warnAboutUnprotectedCopy(message) {
+  if (state.data && state.data.unprotectedSecrets) toast(message, 'error');
+}
+
 async function refreshKeys() {
   try {
     state.keys = await bridge.scanKeys();
@@ -365,6 +371,7 @@ document.addEventListener('click', async (e) => {
       $('#data-dir').title = res;
       renderSettings();
       toast('Папка хранения изменена');
+      warnAboutUnprotectedCopy('В новой папке остаются незащищённые пароли — установите мастер-пароль');
     }
     return;
   }
@@ -372,7 +379,10 @@ document.addEventListener('click', async (e) => {
   if (action === 'open-ssh') { bridge.openSshFolder(); return; }
   if (action === 'export-backup') {
     const res = await bridge.exportBackup();
-    if (res) toast('Резервная копия сохранена');
+    if (res) {
+      toast('Резервная копия сохранена');
+      warnAboutUnprotectedCopy('Копия содержит незащищённые пароли — установите мастер-пароль');
+    }
     return;
   }
   if (action === 'restore-backup') { restoreBackupConfirm(); return; }

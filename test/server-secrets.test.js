@@ -109,6 +109,21 @@ test('migrateLegacySecrets: без секретов блок secrets не соз
   assert.ok(!('secrets' in result.data));
 });
 
+test('migrateLegacySecrets: дубликат id — второй пароль не теряется молча', () => {
+  const input = baseData([
+    { id: 'sv_1', host: 'a.example', password: 'first-secret' },
+    { id: 'sv_1', host: 'b.example', password: 'second-secret' }
+  ]);
+
+  const result = storage.migrateLegacySecrets(input);
+
+  assert.strictEqual(result.moved, 1);
+  assert.deepStrictEqual(result.data.secrets, { sv_1: 'first-secret' });
+  assert.ok(!('password' in result.data.servers[0]));
+  // конфликт id: legacy-поле второй записи остаётся, а не удаляется молча
+  assert.strictEqual(result.data.servers[1].password, 'second-secret');
+});
+
 // ---------- чистая функция: санитизация для рендера ----------
 
 test('sanitizeForRenderer: пароли не уходят, сервер получает hasPassword', () => {
@@ -286,7 +301,70 @@ test('storage: encrypted legacy-пароль внутри servers мигриру
   assert.ok(!raw.includes(SERVER));
 });
 
+test('storage: unlock уже мигрированного хранилища не перезаписывает data.json', () => {
+  reset();
+  storage.save(baseData([{ id: 'sv_1', host: 'h' }]));
+  storage.setMasterPassword({ next: MASTER });
+  storage.setServerPassword('sv_1', SERVER);
+
+  const before = readRawFile();
+  storage.lock();
+  assert.ok(storage.unlock(MASTER));
+
+  // миграции нет (result.moved === 0) — файл и его mtime не трогаем
+  assert.strictEqual(readRawFile(), before);
+  assert.strictEqual(storage.getServerPassword('sv_1'), SERVER);
+});
+
+test('storage: сбой записи при миграции не ломает unlock, данные остаются в памяти', () => {
+  reset();
+  writeEncryptedFile(baseData([{ id: 'sv_1', host: 'h', password: SERVER }]), MASTER);
+
+  const rename = fs.renameSync;
+  fs.renameSync = () => { throw new Error('read-only filesystem'); };
+  let unlocked;
+  try {
+    unlocked = storage.unlock(MASTER);
+  } finally {
+    fs.renameSync = rename;
+  }
+
+  // unlock не бросил: main разблокирован согласованно, миграция в памяти
+  assert.ok(unlocked);
+  assert.strictEqual(unlocked.servers[0].hasPassword, true);
+  assert.strictEqual(storage.getServerPassword('sv_1'), SERVER);
+
+  // следующая успешная запись фиксирует миграцию зашифрованной
+  storage.setMasterPassword({ current: MASTER, next: MASTER });
+  assert.strictEqual(JSON.parse(readRawFile()).encrypted, true);
+  assert.ok(!readRawFile().includes(SERVER));
+});
+
 // ---------- интеграция: снятие шифрования ----------
+
+test('storage: дубликат id с legacy-паролем не теряет второй секрет', () => {
+  reset();
+  writePlainFile(baseData([
+    { id: 'sv_1', host: 'a.example', password: 'first-secret' },
+    { id: 'sv_1', host: 'b.example', password: 'second-secret' }
+  ]));
+
+  const view = storage.getData();
+  assert.deepStrictEqual(view.servers.map((s) => s.hasPassword), [true, true]);
+  assert.strictEqual(view.unprotectedSecrets, true);
+  assert.throws(() => storage.save(view), /незащищённые пароли/);
+  assert.ok(readRawFile().includes('second-secret')); // ничего не записали и не потеряли
+
+  // при установке мастер-пароля второй секрет сохраняется внутри шифра
+  storage.setMasterPassword({ next: MASTER });
+  const raw = readRawFile();
+  assert.strictEqual(JSON.parse(raw).encrypted, true);
+  assert.ok(!raw.includes('first-secret'));
+  assert.ok(!raw.includes('second-secret'));
+  storage.lock();
+  const unlocked = storage.unlock(MASTER);
+  assert.deepStrictEqual(unlocked.servers.map((s) => s.hasPassword), [true, true]);
+});
 
 test('storage: снятие мастер-пароля при секретах — отказ без confirmRemoveSecrets', () => {
   reset();

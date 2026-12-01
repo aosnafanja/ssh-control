@@ -255,7 +255,11 @@ body {
   background: var(--badge-bg); color: var(--text-2);
 }
 .badge.type { color: var(--accent); background: var(--accent-soft); }
-.badge.warn { color: var(--danger); background: var(--danger-soft); }
+/* AA: --danger на --danger-soft даёт 3.0:1 (светлая) / 3.9:1 (тёмная) при
+   11px — ниже 4.5. --text на той же подложке: 14.3:1 / 12.6:1 (расчёт WCAG
+   на --card-bg); семантику держат текст, ⚠ и красная подложка токена,
+   который переопределён во всех трёх темах. */
+.badge.warn { color: var(--text); background: var(--danger-soft); }
 
 .key-detail { display: none; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
 .key-card.open .key-detail { display: block; }
