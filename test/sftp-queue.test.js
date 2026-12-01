@@ -200,10 +200,14 @@ test('sftpQueue: progress обновляет переданные байты а�
 test('sftpQueue: progress не мутирует state и игнорирует завершённые', () => {
   let state = addMany(createQueue(), [transfer('t1', 's1'), transfer('t2', 's1')]);
   state = start(state, 's1');
-  const before = JSON.stringify(state);
-  state = progress(state, 't1', 100);
-  assert.strictEqual(JSON.stringify(before).length > 0, true);
-  state = done(state, 't1');
+  const before = findItem(state, 't1');
+  const progressed = progress(state, 't1', 100);
+  assert.notStrictEqual(progressed, state);
+  assert.strictEqual(findItem(progressed, 't1').transferred, 100);
+  // Прежний элемент не изменился: редуктор не мутирует вход.
+  assert.strictEqual(findItem(state, 't1'), before);
+  assert.strictEqual(before.transferred, 0);
+  state = done(progressed, 't1');
   const afterDone = state;
   assert.strictEqual(progress(state, 't1', 500), afterDone);
   assert.strictEqual(progress(state, 'unknown', 500), afterDone);
@@ -285,6 +289,7 @@ test('sftpQueue: clear удаляет только завершённые', () =
   ]);
   state = start(state, 's1');
   state = done(state, 't1');
+  state = start(state, 's1');
   state = start(state, 's2');
   state = error(state, 't3', 'Сбой');
   state = reduce(state, { type: 'clear' });
@@ -318,7 +323,7 @@ test('sftpQueue: инвариант «один активный на сесси�
   }
   assert.strictEqual(findActive(state, 's1'), null);
   assert.deepStrictEqual(
-    state.items.filter(isFinished).map((item) => item.status),
+    state.items.filter((item) => isFinished(item.status)).map((item) => item.status),
     ['done', 'done', 'done', 'canceled', 'done', 'done', 'done', 'error', 'done', 'done']
   );
 });
