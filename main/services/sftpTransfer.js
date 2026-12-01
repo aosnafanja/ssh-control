@@ -319,10 +319,16 @@ function wireStreams(record, readStream, writeStream) {
     if (record.canceled || record.finished) return;
     finishTransfer(record, TRANSFER_STATUS.ERROR, mapTransferError(err, record, 'write'));
   });
-  writeStream.on('finish', () => {
+  // ssh2 createWriteStream (upload) не эмитит 'finish' — только 'close' после
+  // закрытия handle (проверено E2E на локальном SFTP-сервере); fs-поток
+  // скачивания эмитит 'finish'. Слушаем оба, завершение идемпотентно по
+  // record.finished, поэтому двойного transfer-done не будет.
+  const onWriteComplete = () => {
     if (record.canceled || record.finished) return;
     finishTransfer(record, TRANSFER_STATUS.DONE);
-  });
+  };
+  writeStream.on('finish', onWriteComplete);
+  writeStream.on('close', onWriteComplete);
 }
 
 function openStreams(record) {

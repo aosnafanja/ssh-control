@@ -157,6 +157,27 @@ function controlledRemoteWriter() {
   return state;
 }
 
+// ssh2 createWriteStream на реальном сервере эмитит 'close', а не 'finish'
+// (проверено E2E): эмулируем это, чтобы регресс «зависший активный трансфер»
+// ловился юнит-тестом.
+function ssh2StyleRemoteWriter() {
+  const state = { chunks: [] };
+  const writable = new stream.Writable({
+    write(chunk, encoding, callback) {
+      state.chunks.push(Buffer.from(chunk));
+      callback();
+    }
+  });
+  const originalEmit = writable.emit.bind(writable);
+  writable.emit = (event, ...args) => {
+    if (event === 'finish') return originalEmit('close');
+    return originalEmit(event, ...args);
+  };
+  state.stream = writable;
+  state.text = () => Buffer.concat(state.chunks).toString('utf8');
+  return state;
+}
+
 function collectingRemoteWriter() {
   const state = { chunks: [] };
   state.stream = new stream.Writable({
@@ -237,6 +258,19 @@ test('sftpTransfer.upload: файл уходит на сервер, progress/tra
   assert.strictEqual(progress[progress.length - 1][2], 11);
   // Локальные абсолютные пути не пересекают IPC (события).
   assert.ok(!JSON.stringify(events).includes(tmpDir));
+});
+
+test('sftpTransfer.upload: ssh2-стрим завершается по close, а не finish (регресс E2E)', async () => {
+  const local = writeLocal('ssh2-close.txt', 'close instead of finish');
+  const writer = ssh2StyleRemoteWriter();
+  remote.createWriteStream = () => writer.stream;
+  attachSession('s1', remote);
+  dialogState.open = { canceled: false, filePaths: [local] };
+
+  const result = await transfer.upload('s1', '/home/user');
+  const done = await waitDone(result.transfers[0].transferId);
+  assert.strictEqual(done[1], 'ok');
+  assert.strictEqual(writer.text(), 'close instead of finish');
 });
 
 test('sftpTransfer.upload: диалог отменён — { canceled: true }, событий нет', async () => {
