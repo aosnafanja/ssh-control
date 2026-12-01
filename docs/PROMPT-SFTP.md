@@ -248,7 +248,7 @@ renderer/styles.css           + классы таблицы/тулбара/оч�
 | `sftp:mkdir` | `sessionId, dir, name` | `{ name }` | недопустимое имя / существует |
 | `sftp:rmdir` | `sessionId, dir, name` | `true` | не пуста / отказ прав |
 | `sftp:unlink` | `sessionId, dir, name` | `true` | отказ прав |
-| `sftp:upload` | `sessionId, dir` | `{ transfers: [{ transferId, name, size }] }` (диалог с `multiSelections`) или `{ canceled: true }` | диалог отменён / файлы недоступны |
+| `sftp:upload` | `sessionId, dir` | `{ transfers: [{ transferId, name, size }], skipped: [{ name, reason }] }` (диалог с `multiSelections`; каталоги/симлинки не передаются — попадают в `skipped`) или `{ canceled: true }` | диалог отменён / файлы недоступны / очередь заполнена |
 | `sftp:download` | `sessionId, dir, name` | `{ transferId }` или `{ canceled: true }` | диалог отменён / нет прав |
 | `sftp:cancel` | `transferId` | `true` | трансфер завершён |
 | `sftp:host-key-decision` | `sessionId, decision` (`accept-once`/`trust`/`reject`) | `true` | нет ожидающего решения |
@@ -455,10 +455,20 @@ vendor-файлов).
 
 - Прогресс: `fastGet`/`fastPut` с `opts.step(transferred, chunk, total)` → `emit('sftp:progress', ...)`,
   троттлинг ~100–200 мс, чтобы не заваливать IPC.
-- Отмена: `transferId` → закрытие локального/удалённого стрима и `client`-объекта
-  трансфера; статус `canceled`. Отмена не трогает SSH-соединение.
+- **Реализация #53:** `fastGet`/`fastPut` не дают отменяемого стрима, поэтому передача
+  идёт через `createReadStream` → `pipe` → `createWriteStream`, прогресс считается по
+  `data` потока-источника (троттлинг 150 мс, финальный прогресс — принудительно),
+  `touch(sessionId)` на каждой порции держит сессию от idle-таймаута.
+- Отмена: `transferId` → `destroy()` локального и удалённого стримов; для скачивания
+  частичный локальный файл удаляется (только если он успел открыться на запись).
+  Ожидающий трансфер снимается с очереди; отмена не трогает SSH-соединение, следующий
+  трансфер сессии стартует сразу.
 - Очередь: main обрабатывает FIFO по одному файлу на сессию (`concurrency = 1` для
-  трансферов; внутренний chunk-concurrency ssh2 остаётся дефолтным 64).
+  трансферов; внутренний chunk-concurrency ssh2 остаётся дефолтным 64). Лимит
+  `SFTP_MAX_QUEUE = 100` считает незавершённые трансферы (pending/active): `done`/
+  `error`/`canceled` освобождают слот, история завершённых хранится до `clear`/закрытия
+  сессии. Закрытие сессии (disconnect/разрыв/idle) отменяет её трансферы через подписку
+  `sftp.onSessionClosed`.
 
 ### 9.4. Drag-and-drop (next-step, не v1)
 

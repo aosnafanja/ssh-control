@@ -26,6 +26,8 @@ const HOST_KEY_DECISION_TIMEOUT_MS = 60 * 1000;
 const HOST_KEY_CACHE_SEPARATOR = '\u0000';
 
 const sessions = new Map();
+// #53: подписчики на закрытие сессии (sftpTransfer отменяет трансферы сессии).
+const sessionCloseListeners = new Set();
 // Параллельные connect к одному serverId: второй детерминированно отклоняется,
 // чтобы не закрывать сессию/соединение первой попытки (§6.2 п.4).
 const pendingConnects = new Map();
@@ -41,6 +43,17 @@ function setEventSink(sink) {
 
 function emit(channel, ...args) {
   if (typeof eventSink === 'function') eventSink(channel, ...args);
+}
+
+function onSessionClosed(listener) {
+  sessionCloseListeners.add(listener);
+}
+
+// Ошибка подписчика не должна мешать закрытию сессии.
+function notifySessionClosed(sessionId, reason) {
+  for (const listener of sessionCloseListeners) {
+    try { listener(sessionId, reason); } catch { /* подписчик не мешает закрытию */ }
+  }
 }
 
 // Подсказка ssh-add для текстов ошибок: только basename ключа из данных
@@ -696,6 +709,7 @@ function closeSession(session, reason) {
     // соединение могло разорваться раньше
   }
   emit('sftp:session-closed', session.sessionId, reason || 'closed');
+  notifySessionClosed(session.sessionId, reason || 'closed');
   return true;
 }
 
@@ -900,5 +914,6 @@ module.exports = {
   unlink,
   touch,
   getSession,
+  onSessionClosed,
   isSessionIdle
 };

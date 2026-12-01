@@ -53,6 +53,9 @@ contextBridge.exposeInMainWorld('api', {
   sftpMkdir: (sessionId, dir, name) => ipcRenderer.invoke('sftp:mkdir', sessionId, dir, name),
   sftpRmdir: (sessionId, dir, name) => ipcRenderer.invoke('sftp:rmdir', sessionId, dir, name),
   sftpUnlink: (sessionId, dir, name) => ipcRenderer.invoke('sftp:unlink', sessionId, dir, name),
+  sftpUpload: (sessionId, dir) => ipcRenderer.invoke('sftp:upload', sessionId, dir),
+  sftpDownload: (sessionId, dir, name) => ipcRenderer.invoke('sftp:download', sessionId, dir, name),
+  sftpCancel: (transferId) => ipcRenderer.invoke('sftp:cancel', transferId),
   sftpHostKeyDecision: (sessionId, decision) =>
     ipcRenderer.invoke('sftp:host-key-decision', sessionId, decision),
   onSftpProgress: (cb) => {
