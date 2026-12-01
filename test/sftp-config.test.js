@@ -31,6 +31,8 @@ test('buildConnectConfig: парольный сервер — host/port/username
   assert.strictEqual(config.port, 22);
   assert.strictEqual(config.username, 'root');
   assert.strictEqual(config.password, PASSWORD);
+  // readyTimeout 20 с — решение владельца; в openClient внутренний таймер ssh2
+  // отключается и заменяется дедлайном с паузой на решение host key.
   assert.strictEqual(config.readyTimeout, 20000);
   assert.strictEqual(config.keepaliveInterval, 0);
   assert.strictEqual(config.privateKey, undefined);
@@ -123,35 +125,31 @@ test('сессии: операции с неизвестным sessionId не п
   assert.doesNotThrow(() => sftp.killAll());
 });
 
-test('connect: без hostVerifier — fail-closed ошибка (сеть не трогаем)', async () => {
-  sftp.setHostKeyVerifier(null);
-  await assert.rejects(
-    sftp.connect(server(), { password: PASSWORD }),
-    /Проверка host key не настроена/
-  );
+test('applyHostKeyDecision: неизвестный/просроченный sessionId — false', () => {
+  assert.strictEqual(sftp.applyHostKeyDecision('sftp_missing', 'accept-once'), false);
+  assert.strictEqual(sftp.applyHostKeyDecision('sftp_missing', 'trust'), false);
+  assert.strictEqual(sftp.applyHostKeyDecision('sftp_missing', 'reject'), false);
+  assert.strictEqual(sftp.applyHostKeyDecision(undefined, 'trust'), false);
 });
 
 test('connect: keyPath вне ~/.ssh отклоняется до сети', async () => {
-  sftp.setHostKeyVerifier(() => false);
+  // Host key проверяется всегда (known_hosts), отдельного verifier для теста
+  // не нужно: путь к ключу валидируется до любого сетевого шага.
   // agent: null — тест не зависит от SSH_AUTH_SOCK окружения и проверяет
   // именно путь к ключу, не открывая сокетов.
   const noAgent = { agent: null };
-  try {
-    await assert.rejects(
-      sftp.connect(keyServer({ keyPath: '/etc/passwd' }), noAgent),
-      /Путь к ключу вне ~\/\.ssh/
-    );
-    await assert.rejects(
-      sftp.connect(keyServer({ keyPath: '../secret' }), noAgent),
-      /Путь к ключу вне ~\/\.ssh/
-    );
-    await assert.rejects(
-      sftp.connect(keyServer({ keyPath: '' }), noAgent),
-      /Не выбран ключ сервера/
-    );
-  } finally {
-    sftp.setHostKeyVerifier(null);
-  }
+  await assert.rejects(
+    sftp.connect(keyServer({ keyPath: '/etc/passwd' }), noAgent),
+    /Путь к ключу вне ~\/\.ssh/
+  );
+  await assert.rejects(
+    sftp.connect(keyServer({ keyPath: '../secret' }), noAgent),
+    /Путь к ключу вне ~\/\.ssh/
+  );
+  await assert.rejects(
+    sftp.connect(keyServer({ keyPath: '' }), noAgent),
+    /Не выбран ключ сервера/
+  );
 });
 
 test('buildAuthCandidates: key — сначала agent, затем privateKey (без дублей)', () => {
@@ -241,6 +239,10 @@ test('mapConnectError: фиксированные тексты ошибок', ()
   assert.strictEqual(
     sftp.mapConnectError(new Error('Timed out while waiting for handshake'), server()).message,
     'Сервер не ответил вовремя'
+  );
+  assert.strictEqual(
+    sftp.mapConnectError(new Error('Host denied (verification failed)'), server()).message,
+    'Host key сервера не прошёл проверку — подключение отменено'
   );
   assert.strictEqual(
     sftp.mapConnectError(new Error('connect ECONNREFUSED 127.0.0.1:22'), server()).message,

@@ -6,6 +6,12 @@ const { Client } = require('ssh2');
 
 const { expandTilde } = require('./connect');
 const { sshDir } = require('./keys');
+const {
+  matchKnownHosts,
+  fingerprintSha256,
+  keyTypeFromBlob,
+  formatKnownHostsLine
+} = require('./knownHosts');
 
 const DEFAULT_PORT = 22;
 const SESSION_ID_PREFIX = 'sftp_';
@@ -13,11 +19,12 @@ const SFTP_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const SFTP_READY_TIMEOUT_MS = 20000;
 const SFTP_KEEPALIVE_INTERVAL_MS = 0;
 const IDLE_SWEEP_INTERVAL_MS = 60 * 1000;
+const HOST_KEY_DECISION_TIMEOUT_MS = 60 * 1000;
+const HOST_KEY_CACHE_SEPARATOR = '\u0000';
 
 const sessions = new Map();
 let seq = 0;
 let eventSink = null;
-let hostKeyVerifier = null;
 let idleSweepTimer = null;
 
 // main.js инжектит сюда функцию, отправляющую события в рендер
@@ -28,13 +35,6 @@ function setEventSink(sink) {
 
 function emit(channel, ...args) {
   if (typeof eventSink === 'function') eventSink(channel, ...args);
-}
-
-// Проверка host key (known_hosts) появится в задаче #50. До неё транспорт
-// fail-closed: без установленного verifier соединение не создаётся, чтобы
-// не выпустить авто-принятие неизвестного ключа.
-function setHostKeyVerifier(fn) {
-  hostKeyVerifier = typeof fn === 'function' ? fn : null;
 }
 
 // Подсказка ssh-add для текстов ошибок: только basename ключа из данных
@@ -137,6 +137,10 @@ function mapConnectError(err, server) {
   if (/privatekey|parse key|parse/i.test(message)) {
     return new Error(`Не удалось прочитать ключ — проверьте файл или загрузите в ssh-agent: ${sshAddHint(server)}`);
   }
+  // Отказ host key (changed/reject/таймаут решения) — отдельный безопасный текст.
+  if (/host key|host denied|verification failed/i.test(message)) {
+    return new Error('Host key сервера не прошёл проверку — подключение отменено');
+  }
   if (/timed out|timeout/i.test(message)) return new Error('Сервер не ответил вовремя');
   return new Error('Не удалось подключиться к серверу');
 }
@@ -211,29 +215,354 @@ function prepareCredentials(server, auth) {
   return credentials;
 }
 
+/* c8 ignore start -- чтение/запись ~/.ssh/known_hosts: ФС-слой (PROMPT-SFTP §10.2) */
+function knownHostsFilePath() {
+  return path.join(sshDir, 'known_hosts');
+}
+
+// Файла нет (или нет прав) — пустой список: любой хост будет unknown,
+// решение принимает пользователь. Авто-принятия неизвестного ключа нет.
+function readKnownHosts() {
+  try {
+    return fs.readFileSync(knownHostsFilePath(), 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Append-only запись доверенного host key: файл не переписывается и не усекается
+ * (чужие строки сохраняются verbatim), запись атомарная через temp-файл в том же
+ * каталоге + rename, права существующего файла сохраняются, дубли не добавляются.
+ * @param {{host: string, port: number, keyType: string, rawKey: Buffer}} entry
+ * @returns {boolean} true — строка добавлена, false — уже была
+ */
+function appendTrustedHost(entry) {
+  const line = formatKnownHostsLine(entry.host, entry.port, entry.keyType, entry.rawKey);
+  const target = knownHostsFilePath();
+
+  // ~/.ssh/known_hosts иногда симлинк (dotfiles) — заменяем целевой файл,
+  // а не симлинк пользователя.
+  let file = target;
+  try {
+    file = fs.realpathSync(target);
+  } catch {
+    // файла ещё нет — создаём по исходному пути
+  }
+
+  let content = '';
+  let mode = 0o600;
+  try {
+    content = fs.readFileSync(file, 'utf8');
+    mode = fs.statSync(file).mode & 0o777;
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (content.split(/\r?\n/).includes(line)) return false;
+
+  const prefix = content.length > 0 && !content.endsWith('\n') ? `${content}\n` : content;
+  const tmp = path.join(
+    path.dirname(file),
+    `.known_hosts.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+  );
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'wx', mode);
+    // openSync применяет umask; возвращаем точные права существующего файла
+    // (или 0600 для нового), чтобы не «потерять» режим при rename.
+    fs.fchmodSync(fd, mode);
+    fs.writeSync(fd, `${prefix}${line}\n`);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, file);
+    return true;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // дескриптор мог уже закрыться
+      }
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // temp-файл мог не создаться
+    }
+    throw err;
+  }
+}
+/* c8 ignore stop */
+
+/**
+ * Ожидание решения по неизвестному host key. Ровно один verify() на попытку:
+ * SSH-2 handshake в ssh2 замирает, пока не вызван переданный verify(allowed)
+ * (проверено по lib/protocol/kex.js). Чистая часть — таймеры инжектируются.
+ * @param {object} options verify/onSettled/timers/timeoutMs + метаданные ключа
+ * @returns {object} request с accept()/reject()/abandon()
+ */
+function createHostKeyRequest(options) {
+  const schedule = (options.timers && options.timers.schedule) || setTimeout;
+  const cancel = (options.timers && options.timers.cancel) || clearTimeout;
+  let settled = false;
+  let timer = null;
+  const request = {
+    sessionId: options.sessionId,
+    host: options.host,
+    port: options.port,
+    fingerprint: options.fingerprint,
+    keyType: options.keyType,
+    rawKey: options.rawKey,
+    settled: false
+  };
+
+  function settle(allowed) {
+    if (settled) return false;
+    settled = true;
+    request.settled = true;
+    if (timer !== null) {
+      cancel(timer);
+      timer = null;
+    }
+    try {
+      options.verify(allowed);
+    } finally {
+      if (typeof options.onSettled === 'function') options.onSettled(request, allowed);
+    }
+    return true;
+  }
+
+  request.accept = () => settle(true);
+  request.reject = () => settle(false);
+  // Соединение разорвалось, решения не будет: verify вызывать незачем.
+  request.abandon = () => {
+    if (settled) return false;
+    settled = true;
+    request.settled = true;
+    if (timer !== null) {
+      cancel(timer);
+      timer = null;
+    }
+    if (typeof options.onSettled === 'function') options.onSettled(request, false);
+    return true;
+  };
+  if (options.timeoutMs > 0) {
+    timer = schedule(() => settle(false), options.timeoutMs);
+  }
+  return request;
+}
+
+// Решение пользователя → ровно один verify(). false — запрос уже решён,
+// просрочен или решение неизвестно.
+function decideHostKey(request, decision, saveTrustedKey) {
+  if (!request || request.settled) return false;
+  if (decision === 'accept-once') return request.accept();
+  if (decision === 'reject') return request.reject();
+  if (decision !== 'trust') return false;
+  const accepted = request.accept();
+  if (accepted && typeof saveTrustedKey === 'function') saveTrustedKey(request);
+  return accepted;
+}
+
+/**
+ * Контроллер host key: verifier для ssh2 hostVerifier + применение решения
+ * пользователя. Сеть/ФС/события инжектируются — логика проверяется юнит-тестами.
+ * Событие sftp:host-key: (sessionId, { fingerprint, keyType, host, status }).
+ * @param {{emit?: Function, saveTrustedHost?: Function, timers?: object}} [options]
+ */
+function createHostKeyDecisionController(options) {
+  const opts = options || {};
+  const emitEvent = typeof opts.emit === 'function' ? opts.emit : () => {};
+  const saveTrustedHost = typeof opts.saveTrustedHost === 'function' ? opts.saveTrustedHost : null;
+  const pending = new Map();
+
+  function createVerifier(config) {
+    const cache = config.cache instanceof Map ? config.cache : new Map();
+    const timeoutMs = config.timeoutMs === undefined ? HOST_KEY_DECISION_TIMEOUT_MS : config.timeoutMs;
+
+    // ssh2 передаёт сырой host key blob (hostHash не задаём).
+    return function hostVerifier(rawKey, verify) {
+      if (!Buffer.isBuffer(rawKey) || rawKey.length === 0) return false;
+      const fingerprint = fingerprintSha256(rawKey);
+      const keyType = keyTypeFromBlob(rawKey);
+      const key = [config.host, config.port || DEFAULT_PORT, fingerprint].join(HOST_KEY_CACHE_SEPARATOR);
+      // Решение, принятое на предыдущей попытке этого connect(): fallback
+      // agent→privateKey не должен показывать модалку второй раз (#49).
+      if (cache.has(key)) return true;
+
+      const match = matchKnownHosts(config.knownHosts, config.host, config.port, rawKey);
+      if (match.status === 'ok') return true;
+      if (match.status === 'changed') {
+        // Изменённый ключ — блок без «принять»: возможна MITM-атака.
+        emitEvent('sftp:host-key', config.sessionId, {
+          fingerprint,
+          keyType,
+          host: config.host,
+          status: 'changed'
+        });
+        return false;
+      }
+      // Пока решение не принято, второй handshake по этой сессии не начинаем.
+      if (pending.has(config.sessionId)) return false;
+
+      const request = createHostKeyRequest({
+        sessionId: config.sessionId,
+        host: config.host,
+        port: config.port,
+        fingerprint,
+        keyType,
+        rawKey,
+        verify,
+        timeoutMs,
+        timers: opts.timers,
+        onSettled: (settledRequest, allowed) => {
+          if (pending.get(config.sessionId) === settledRequest) pending.delete(config.sessionId);
+          if (allowed) cache.set(key, true);
+        }
+      });
+      pending.set(config.sessionId, request);
+      emitEvent('sftp:host-key', config.sessionId, {
+        fingerprint,
+        keyType,
+        host: config.host,
+        status: 'unknown'
+      });
+      return undefined;
+    };
+  }
+
+  function apply(sessionId, decision) {
+    const request = pending.get(sessionId);
+    if (!request) return false;
+    let writeTrusted = null;
+    if (decision === 'trust' && saveTrustedHost) {
+      writeTrusted = (trusted) => {
+        try {
+          saveTrustedHost({
+            host: trusted.host,
+            port: trusted.port,
+            keyType: trusted.keyType,
+            rawKey: trusted.rawKey
+          });
+        } catch {
+          // known_hosts недоступен для записи: соединение уже принято
+          // (accept-once), пользователь получает предупреждение, сессия живёт.
+          emitEvent('sftp:host-key-warning', sessionId, {
+            code: 'known-hosts-write-failed',
+            host: trusted.host
+          });
+        }
+      };
+    }
+    const applied = decideHostKey(request, decision, writeTrusted);
+    if (applied) pending.delete(sessionId);
+    return applied;
+  }
+
+  function cancel(sessionId) {
+    const request = pending.get(sessionId);
+    if (!request) return false;
+    request.abandon();
+    pending.delete(sessionId);
+    return true;
+  }
+
+  return { createVerifier, apply, cancel };
+}
+
+const hostKeyGate = createHostKeyDecisionController({
+  emit,
+  saveTrustedHost: appendTrustedHost
+});
+
+/**
+ * Применяет решение пользователя по ожидающему host key. IPC-канал
+ * sftp:host-key-decision регистрируется в #51.
+ * @param {string} sessionId
+ * @param {'accept-once'|'trust'|'reject'} decision
+ * @returns {boolean} false — нет ожидающего/просроченного решения
+ */
+function applyHostKeyDecision(sessionId, decision) {
+  return hostKeyGate.apply(String(sessionId), decision);
+}
+
 /* c8 ignore start -- сетевой слой ssh2 не покрывается unit-тестами (PROMPT-SFTP §10.2) */
-function openClient(config) {
+// readyTimeout (20 с, решение владельца) реализован здесь, а не внутренним
+// таймером ssh2: его таймер продолжает тикать, пока асинхронный hostVerifier
+// ждёт решения пользователя (до 60 с), и убил бы handshake раньше. Поэтому
+// внутренний таймер ssh2 отключается (buildConnectConfig по-прежнему возвращает
+// readyTimeout 20 с — это контракт и решение владельца), а дедлайн ведёт
+// openClient: 20 с на ответ сервера, пауза на время решения host key, затем
+// снова 20 с на аутентификацию.
+function openClient(config, verifyHostKey) {
   return new Promise((resolve, reject) => {
     const client = new Client();
     let settled = false;
+    let deadline = null;
+
+    const clearDeadline = () => {
+      if (deadline !== null) clearTimeout(deadline);
+      deadline = null;
+    };
+
     const fail = (err) => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       try {
-        client.end();
+        // destroy(), а не end(): при висящем TCP-connect end() не рвёт
+        // подключающийся сокет, и неудачная попытка висела бы до таймаута ОС.
+        client.destroy();
       } catch {
-        // сокет мог не открыться — end() в этом случае безопасен
+        // сокет мог не создаться — destroy() в этом случае безопасен
       }
       reject(err);
     };
+
+    const armDeadline = () => {
+      clearDeadline();
+      deadline = setTimeout(
+        () => fail(new Error('Timed out while waiting for handshake')),
+        SFTP_READY_TIMEOUT_MS
+      );
+    };
+
+    // Внутренний таймер ssh2 не умеет паузу на время решения host key:
+    // отключаем его, дедлайн ведёт armDeadline() (см. комментарий выше).
+    config.readyTimeout = 0;
+
+    // verify оборачиваем: после решения (accept/trust/reject) сервер уже
+    // ответил, взводим дедлайн заново — ждём только аутентификацию.
+    config.hostVerifier = (key, verify) => {
+      clearDeadline();
+      try {
+        return verifyHostKey(key, (permitted) => {
+          armDeadline();
+          verify(permitted);
+        });
+      } catch {
+        // Любая ошибка проверки host key — fail-closed.
+        return false;
+      }
+    };
+
     client.once('ready', () => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       resolve(client);
+    });
+    // Переkex (rekey) после ready тоже вызывает hostVerifier и заново взводит
+    // дедлайн; снимаем его на завершении рукопожатия, иначе живая сессия
+    // закрылась бы через 20 с после успешного rekey.
+    client.on('handshake', () => {
+      if (settled) clearDeadline();
     });
     // on, не once: после отказа клиент может эмитить второй error сокета
     // (ECONNRESET) — без слушателя это уронило бы main-процесс.
     client.on('error', fail);
+    armDeadline();
     try {
       client.connect(config);
     } catch (err) {
@@ -258,26 +587,41 @@ function readHome(sftp) {
 
 /**
  * Открывает SFTP-сессию: ssh2 Client → ready → SFTP-подсистема.
+ * Host key всегда проверяется по ~/.ssh/known_hosts: ok — сразу, changed —
+ * блок, unknown — пауза до решения пользователя (applyHostKeyDecision).
  * Сначала пробуется agent, при отказе авторизации — ключ из файла.
  * @param {object} server данные сервера из data.json
  * @param {{password?: string, agent?: string|null}} [auth] секреты из расшифрованного хранилища
  * @returns {Promise<{sessionId: string, home: string}>}
  */
 async function connect(server, auth) {
-  // fail-closed: без проверки host key соединение невозможно
-  if (typeof hostKeyVerifier !== 'function') throw new Error('Проверка host key не настроена');
-
   const s = validateServer(server);
+  // sessionId генерируется до handshake: событие sftp:host-key и канал
+  // решения ссылаются на него, а модалка может появиться до ready.
+  const sessionId = nextSessionId();
   const candidates = buildAuthCandidates(s, prepareCredentials(s, auth));
+  const host = String(s.host);
+  const port = Number(s.port) || DEFAULT_PORT;
+  const knownHosts = readKnownHosts();
+  // Решение host key кэшируется только внутри одного connect(): при
+  // fallback agent→privateKey модалка не показывается дважды (#49).
+  const hostVerifier = hostKeyGate.createVerifier({
+    sessionId,
+    host,
+    port,
+    knownHosts,
+    cache: new Map()
+  });
 
   let client = null;
   for (let i = 0; i < candidates.length; i += 1) {
     const config = buildConnectConfig(s, candidates[i]);
-    config.hostVerifier = hostKeyVerifier;
     try {
-      client = await openClient(config);
+      client = await openClient(config, hostVerifier);
       break;
     } catch (err) {
+      // Не оставляем ожидание решения висеть после неудачного handshake.
+      hostKeyGate.cancel(sessionId);
       const hasNext = i < candidates.length - 1;
       // Отказ авторизации — пробуем следующий способ (agent → ключ из файла).
       // openClient уже закрыл неудачный клиент перед reject.
@@ -296,23 +640,24 @@ async function connect(server, auth) {
     } catch {
       // соединение уже могло закрыться
     }
+    hostKeyGate.cancel(sessionId);
     throw new Error('Не удалось открыть SFTP-подсистему');
   }
 
   const now = Date.now();
   const session = {
-    sessionId: nextSessionId(),
+    sessionId,
     client,
     sftp,
     serverId: resolveServerId(s),
     connectedAt: now,
     lastAt: now
   };
-  sessions.set(session.sessionId, session);
+  sessions.set(sessionId, session);
   watchClient(session);
   ensureIdleSweepTimer();
 
-  return { sessionId: session.sessionId, home: await readHome(sftp) };
+  return { sessionId, home: await readHome(sftp) };
 }
 /* c8 ignore stop */
 
@@ -403,11 +748,12 @@ function killAll() {
 
 module.exports = {
   setEventSink,
-  setHostKeyVerifier,
   buildConnectConfig,
   buildAuthCandidates,
   isAuthError,
   mapConnectError,
+  createHostKeyDecisionController,
+  applyHostKeyDecision,
   connect,
   disconnect,
   killAll,
