@@ -148,6 +148,64 @@ test('hostMatches: шаблоны известных хостов (* и ?)', () 
   assert.strictEqual(knownHosts.hostMatches(question, 'db12.example.com', 22), false);
 });
 
+test('hostMatches: негация ! — исключение побеждает позитивный шаблон', () => {
+  // OpenSSH match_pattern_list: !evil.example.com исключает хост, несмотря
+  // на то что *.example.com ниже совпал бы. Иначе — fail-open расширение.
+  const entry = knownHosts.parseKnownHostsLine(
+    `!evil.example.com,*.example.com ${ED25519} ${KEY_B64}`
+  );
+  assert.strictEqual(knownHosts.hostMatches(entry, 'evil.example.com', 22), false);
+  assert.strictEqual(knownHosts.hostMatches(entry, 'good.example.com', 22), true);
+});
+
+test('hostMatches: несколько негаций, wildcard-негация и негация без совпадения', () => {
+  const multi = knownHosts.parseKnownHostsLine(
+    `!a.example.com,!b.example.com,*.example.com ${ED25519} ${KEY_B64}`
+  );
+  assert.strictEqual(knownHosts.hostMatches(multi, 'a.example.com', 22), false);
+  assert.strictEqual(knownHosts.hostMatches(multi, 'b.example.com', 22), false);
+  assert.strictEqual(knownHosts.hostMatches(multi, 'c.example.com', 22), true);
+
+  // Негативный шаблон не совпал — решает позитивный.
+  const noHit = knownHosts.parseKnownHostsLine(`!evil.example.com,example.com ${ED25519} ${KEY_B64}`);
+  assert.strictEqual(knownHosts.hostMatches(noHit, 'example.com', 22), true);
+
+  // Негация может быть шаблоном.
+  const wildcardNegation = knownHosts.parseKnownHostsLine(
+    `!db?.example.com,db*.example.com ${ED25519} ${KEY_B64}`
+  );
+  assert.strictEqual(knownHosts.hostMatches(wildcardNegation, 'db1.example.com', 22), false);
+  assert.strictEqual(knownHosts.hostMatches(wildcardNegation, 'db10.example.com', 22), true);
+});
+
+test('hostMatches: регистр хостов не важен (OpenSSH match_hostname)', () => {
+  const entry = knownHosts.parseKnownHostsLine(`example.com ${ED25519} ${KEY_B64}`);
+  assert.strictEqual(knownHosts.hostMatches(entry, 'EXAMPLE.com', 22), true);
+  assert.strictEqual(knownHosts.hostMatches(entry, 'Example.COM', 22), true);
+
+  // В файле тоже может оказаться хост в верхнем регистре (ручная правка).
+  const upperEntry = knownHosts.parseKnownHostsLine(`EXAMPLE.COM ${ED25519} ${KEY_B64}`);
+  assert.strictEqual(knownHosts.hostMatches(upperEntry, 'example.com', 22), true);
+
+  // Шаблоны и `!`-шаблоны сравниваются без учёта регистра.
+  const wildcard = knownHosts.parseKnownHostsLine(`*.Example.COM ${ED25519} ${KEY_B64}`);
+  assert.strictEqual(knownHosts.hostMatches(wildcard, 'A.example.com', 22), true);
+  const negated = knownHosts.parseKnownHostsLine(
+    `!EVIL.example.com,*.example.com ${ED25519} ${KEY_B64}`
+  );
+  assert.strictEqual(knownHosts.hostMatches(negated, 'evil.EXAMPLE.com', 22), false);
+});
+
+test('hostMatches: хэшированный хост считается по lowercase (и с портом)', () => {
+  const hashed = knownHosts.parseKnownHostsLine(hashedLine('example.com'));
+  assert.strictEqual(knownHosts.hostMatches(hashed, 'EXAMPLE.com', 22), true);
+  assert.strictEqual(knownHosts.hostMatches(hashed, 'Example.Com', 22), true);
+
+  const hashedPort = knownHosts.parseKnownHostsLine(hashedLine('[example.com]:2222'));
+  assert.strictEqual(knownHosts.hostMatches(hashedPort, 'EXAMPLE.com', 2222), true);
+  assert.strictEqual(knownHosts.hostMatches(hashedPort, 'EXAMPLE.com', 22), false);
+});
+
 // --- matchKnownHosts -------------------------------------------------------
 
 test('matchKnownHosts: ok — хост найден и ключ совпал', () => {
@@ -209,6 +267,28 @@ test('matchKnownHosts: хэшированный хост — ok/changed/unknown'
   );
 });
 
+test('matchKnownHosts: негация ! — исключённый хост не даёт ok', () => {
+  const text = `!evil.example.com,*.example.com ${ED25519} ${KEY_B64}`;
+  // Других строк нет: исключённый хост не найден (а не fail-open ok).
+  assert.strictEqual(knownHosts.matchKnownHosts(text, 'evil.example.com', 22, KEY).status, 'unknown');
+  assert.strictEqual(knownHosts.matchKnownHosts(text, 'good.example.com', 22, KEY).status, 'ok');
+  // Исключённый хост не «изменён» другой строкой с чужим ключом.
+  const textWithOther = [text, `evil.example.com ${ED25519} ${OTHER_KEY_B64}`].join('\n');
+  assert.strictEqual(knownHosts.matchKnownHosts(textWithOther, 'evil.example.com', 22, KEY).status, 'changed');
+});
+
+test('matchKnownHosts: регистр хоста — запись lowercase, запрос в другом регистре', () => {
+  assert.strictEqual(knownHosts.matchKnownHosts(PLAIN_LINE, 'EXAMPLE.com', 22, KEY).status, 'ok');
+  assert.strictEqual(
+    knownHosts.matchKnownHosts(`EXAMPLE.COM ${ED25519} ${KEY_B64}`, 'example.com', 22, KEY).status,
+    'ok'
+  );
+  assert.strictEqual(
+    knownHosts.matchKnownHosts(hashedLine('example.com'), 'Example.COM', 22, KEY).status,
+    'ok'
+  );
+});
+
 test('matchKnownHosts: огромный файл не падает и находит запись', () => {
   const junk = [];
   for (let i = 0; i < 10000; i += 1) junk.push(`# строка ${i}`);
@@ -267,6 +347,20 @@ test('formatKnownHostsLine: round-trip через parse/hostMatches/matchKnownHo
     assert.strictEqual(knownHosts.matchKnownHosts(line, 'example.com', port, KEY).status, 'ok');
     assert.strictEqual(knownHosts.matchKnownHosts(line, 'example.com', port, OTHER_KEY).status, 'changed');
   }
+});
+
+test('formatKnownHostsLine: хост пишется в нижнем регистре (OpenSSH format_host_entry)', () => {
+  assert.strictEqual(
+    knownHosts.formatKnownHostsLine('Example.COM', 22, ED25519, KEY),
+    `example.com ${ED25519} ${KEY_B64}`
+  );
+  assert.strictEqual(
+    knownHosts.formatKnownHostsLine('Example.COM', 2222, ED25519, KEY),
+    `[example.com]:2222 ${ED25519} ${KEY_B64}`
+  );
+  // Round-trip с записью в нижнем и запросом в любом регистре.
+  const line = knownHosts.formatKnownHostsLine('Example.COM', 2222, ED25519, KEY);
+  assert.strictEqual(knownHosts.matchKnownHosts(line, 'EXAMPLE.com', 2222, KEY).status, 'ok');
 });
 
 test('formatKnownHostsLine: небезопасные host/keyType отклоняются', () => {

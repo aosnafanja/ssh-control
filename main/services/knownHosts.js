@@ -58,9 +58,11 @@ function parseKnownHostsLine(line) {
 }
 
 // OpenSSH ищет в known_hosts строку "host" для порта 22 и "[host]:port" иначе.
+// Хосты сравниваются без учёта регистра: OpenSSH нормализует hostname в нижний
+// регистр (match_hostname), поэтому lookup тоже lower-case.
 function hostLookup(host, port) {
   const portNumber = port === undefined || port === null || port === '' ? 22 : Number(port);
-  const hostname = String(host);
+  const hostname = String(host).toLowerCase();
   return portNumber === 22 ? hostname : `[${hostname}]:${portNumber}`;
 }
 
@@ -74,9 +76,25 @@ function hostPatternMatches(pattern, lookup) {
   return new RegExp(`^${source}$`).test(lookup);
 }
 
+// Семантика OpenSSH match_pattern_list для списка хостов одной строки:
+// шаблон с ведущим '!' — исключение, любой негативный матч побеждает;
+// иначе достаточно любого позитивного матча. Регистр шаблонов и lookup
+// не важен (хосты lower-case).
+function hostListMatches(patterns, lookup) {
+  let positive = false;
+  for (const rawPattern of patterns) {
+    const negated = rawPattern.startsWith('!');
+    const pattern = (negated ? rawPattern.slice(1) : rawPattern).toLowerCase();
+    if (!hostPatternMatches(pattern, lookup)) continue;
+    if (negated) return false;
+    positive = true;
+  }
+  return positive;
+}
+
 /**
- * Совпадает ли запись known_hosts с хостом/портом (обычные, списки, [host]:port,
- * хэшированные |1|salt|hmac-sha1).
+ * Совпадает ли запись known_hosts с хостом/портом (обычные, списки, `!`-исключения,
+ * [host]:port, хэшированные |1|salt|hmac-sha1). Регистр хоста не важен.
  * @param {object|null} entry результат parseKnownHostsLine
  * @param {string} host
  * @param {number|string} [port]
@@ -90,12 +108,13 @@ function hostMatches(entry, host, port) {
     const salt = decodeBase64(entry.salt);
     const expected = decodeBase64(entry.hmac);
     if (!salt || !expected) return false;
+    // OpenSSH хэширует hostname в нижнем регистре (и "[host]:port" для не-22).
     const actual = crypto.createHmac('sha1', salt).update(lookup).digest();
     return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
   }
 
   if (!Array.isArray(entry.hosts)) return false;
-  return entry.hosts.some((pattern) => hostPatternMatches(pattern, lookup));
+  return hostListMatches(entry.hosts, lookup);
 }
 
 function knownHostLines(textOrLines) {
@@ -166,8 +185,8 @@ function keyTypeFromBlob(rawKey) {
  * @returns {string}
  */
 function formatKnownHostsLine(host, port, keyType, rawKey) {
-  const hostname = String(host === undefined || host === null ? '' : host).trim();
-  if (!hostname || !HOST_PATTERN_RE.test(hostname)) {
+  const rawHostname = String(host === undefined || host === null ? '' : host).trim();
+  if (!rawHostname || !HOST_PATTERN_RE.test(rawHostname)) {
     throw new Error('Недопустимый адрес сервера для known_hosts');
   }
   const portNumber = port === undefined || port === null || port === '' ? 22 : Number(port);
@@ -180,6 +199,9 @@ function formatKnownHostsLine(host, port, keyType, rawKey) {
   if (!Buffer.isBuffer(rawKey) || rawKey.length === 0) {
     throw new Error('Недопустимый ключ для known_hosts');
   }
+  // OpenSSH хранит хосты в нижнем регистре (format_host_entry): пишем так же,
+  // чтобы следующая проверка не зависела от регистра в данных сервера.
+  const hostname = rawHostname.toLowerCase();
   const hostField = portNumber === 22 ? hostname : `[${hostname}]:${portNumber}`;
   return `${hostField} ${keyType} ${rawKey.toString('base64')}`;
 }

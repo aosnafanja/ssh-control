@@ -380,14 +380,13 @@ function createHostKeyDecisionController(options) {
   function createVerifier(config) {
     const cache = config.cache instanceof Map ? config.cache : new Map();
     const timeoutMs = config.timeoutMs === undefined ? HOST_KEY_DECISION_TIMEOUT_MS : config.timeoutMs;
-    const cacheKey = [config.host, config.port || DEFAULT_PORT, ''].join(HOST_KEY_CACHE_SEPARATOR);
 
     // ssh2 передаёт сырой host key blob (hostHash не задаём).
     return function hostVerifier(rawKey, verify) {
       if (!Buffer.isBuffer(rawKey) || rawKey.length === 0) return false;
       const fingerprint = fingerprintSha256(rawKey);
       const keyType = keyTypeFromBlob(rawKey);
-      const key = cacheKey + fingerprint;
+      const key = [config.host, config.port || DEFAULT_PORT, fingerprint].join(HOST_KEY_CACHE_SEPARATOR);
       // Решение, принятое на предыдущей попытке этого connect(): fallback
       // agent→privateKey не должен показывать модалку второй раз (#49).
       if (cache.has(key)) return true;
@@ -512,9 +511,11 @@ function openClient(config, verifyHostKey) {
       settled = true;
       clearDeadline();
       try {
-        client.end();
+        // destroy(), а не end(): при висящем TCP-connect end() не рвёт
+        // подключающийся сокет, и неудачная попытка висела бы до таймаута ОС.
+        client.destroy();
       } catch {
-        // сокет мог не открыться — end() в этом случае безопасен
+        // сокет мог не создаться — destroy() в этом случае безопасен
       }
       reject(err);
     };
