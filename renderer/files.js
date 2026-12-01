@@ -1,8 +1,9 @@
 'use strict';
 
 // Раздел «Файлы» (SFTP, P2 #52): подключение к сохранённому серверу, листинг,
-// навигация по каталогам и модалка host key. Трансферы/очередь — #53,
-// операции с каталогами — #54: здесь только скелет и помеченные заглушки.
+// навигация по каталогам и модалка host key. Трансферы, прогресс и очередь —
+// #53: панель очереди и события живут в files-transfer.js; операции с
+// каталогами — #54 (кнопка «Новая папка» пока заглушка).
 
 (function () {
   const bridge = window.api;
@@ -103,6 +104,11 @@
     return entry && typeof entry === 'object' ? entry : null;
   }
 
+  function selectedEntry() {
+    if (!filesState.selectedName) return null;
+    return filesState.entries.find((entry) => entry.name === filesState.selectedName) || null;
+  }
+
   function posixJoin(dir, name) {
     if (!dir || dir === POSIX_ROOT) return POSIX_ROOT + name;
     return dir.replace(/\/+$/, '') + '/' + name;
@@ -180,6 +186,20 @@
     if (hiddenToggle) {
       hiddenToggle.classList.toggle('active', filesState.showHidden);
       hiddenToggle.setAttribute('aria-pressed', filesState.showHidden ? 'true' : 'false');
+    }
+    // «Загрузить» — multi-upload в любой каталог соединения; «Скачать» — только
+    // для выбранного обычного файла (каталоги/симлинки не передаются, §7.4).
+    const uploadButton = $('[data-action="files-upload"]');
+    if (uploadButton) {
+      uploadButton.disabled = !connected;
+      uploadButton.title = connected ? 'Загрузить файлы на сервер' : 'Сначала подключитесь к серверу';
+    }
+    const downloadButton = $('[data-action="files-download"]');
+    const selected = selectedEntry();
+    const canDownload = connected && !!selected && entryType(selected) === 'file';
+    if (downloadButton) {
+      downloadButton.disabled = !canDownload;
+      downloadButton.title = canDownload ? 'Скачать выбранный файл' : 'Выберите файл для скачивания';
     }
   }
 
@@ -295,6 +315,9 @@
     filesState.selectedName = '';
     filesState.status = 'idle';
     filesState.lastError = '';
+    // Очередь принадлежит сессии: при её закрытии строки сбрасываются, а сами
+    // трансферы отменяет main (sftpTransfer.cancelAll по sftp:session-closed).
+    if (window.FilesTransfer) window.FilesTransfer.reset();
     render();
   }
 
@@ -317,6 +340,8 @@
     if (!sessionId) return;
     listSeq += 1;
     filesState.sessionId = null;
+    // Очередь принадлежит закрываемой сессии: строки не должны пережить её.
+    if (window.FilesTransfer) window.FilesTransfer.reset();
     try {
       await bridge.sftpDisconnect(sessionId);
     } catch {
@@ -412,6 +437,22 @@
     void navigate(filesState.dir || filesState.home || POSIX_ROOT);
   }
 
+  // Трансферы: диалоги и очередь в main; рендер передаёт только sessionId и
+  // удалённый dir/name, строки очереди показывает files-transfer.js.
+  function uploadFiles() {
+    if (filesState.status !== 'connected' || !filesState.sessionId) return;
+    if (window.FilesTransfer) void window.FilesTransfer.upload(filesState.sessionId, filesState.dir);
+  }
+
+  function downloadSelected() {
+    if (filesState.status !== 'connected' || !filesState.sessionId) return;
+    const entry = selectedEntry();
+    if (!entry || entryType(entry) !== 'file') return;
+    if (window.FilesTransfer) {
+      void window.FilesTransfer.download(filesState.sessionId, filesState.dir, entry);
+    }
+  }
+
   function enterDir(name) {
     if (!filesState.dir || filesState.status !== 'connected') return;
     void navigate(posixJoin(filesState.dir, name));
@@ -434,6 +475,7 @@
     if (!entry) return;
     filesState.selectedName = entry.name;
     highlightSelection();
+    renderToolbar();
     rows[clamped].focus();
   }
 
@@ -558,11 +600,18 @@
     else if (action === 'files-home') goHome();
     else if (action === 'files-refresh') refreshDir();
     else if (action === 'files-toggle-hidden') toggleHidden();
+    else if (action === 'files-upload') uploadFiles();
+    else if (action === 'files-download') downloadSelected();
   }
 
   function onDocumentClick(e) {
     const target = e.target && e.target.closest ? e.target.closest('[data-action]') : null;
     const action = target ? String(target.dataset.action || '') : '';
+    if (action.indexOf('files-transfer-') === 0) {
+      // Отмена трансфера и «Очистить завершённые» — зона files-transfer.js.
+      if (window.FilesTransfer) window.FilesTransfer.handleAction(action, target);
+      return;
+    }
     if (action.indexOf('files-hk-') === 0) {
       handleHostKeyAction(action);
       return;
@@ -591,6 +640,8 @@
     if (!entry) return;
     filesState.selectedName = entry.name;
     highlightSelection();
+    // «Скачать» активна только для выбранного обычного файла (§7.4).
+    renderToolbar();
   }
 
   function onBodyDoubleClick(e) {
@@ -633,6 +684,15 @@
     document.addEventListener('click', onDocumentClick);
     document.addEventListener('change', onServerChange);
     document.addEventListener('keydown', onKeydown);
+    // Панель очереди трансферов: свои подписки sftp:progress/transfer-done.
+    if (window.FilesTransfer) {
+      window.FilesTransfer.init({
+        displayName,
+        humanizeError,
+        isSessionActive: (sessionId) => filesState.sessionId === sessionId,
+        onUploadDone: refreshDir
+      });
+    }
     bridge.onSftpSessionClosed(onSessionClosed);
     bridge.onSftpHostKey(onHostKey);
     bridge.onSftpHostKeyWarning(onHostKeyWarning);

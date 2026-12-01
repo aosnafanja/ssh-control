@@ -620,8 +620,55 @@ body {
 .files-mode .mono { font-size: 12px; }
 .files-size, .files-mtime { font-size: 12px; white-space: nowrap; }
 
+/* ---------- Files / SFTP: трансферы (#53) ---------- */
 .files-queue {
-  flex-shrink: 0; padding: 10px 30px 14px;
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 6px;
+  max-height: 220px; overflow-y: auto;
+  padding: 10px 30px 14px;
   border-top: 1px solid var(--border);
   color: var(--text-2); font-size: 12px;
 }
+.files-queue-head {
+  position: sticky; top: 0; z-index: 1;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  background: var(--content-bg);
+}
+.files-queue-head h3 { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.files-queue-head .btn { padding: 4px 10px; font-size: 12px; }
+.files-queue-empty { padding: 2px 0 4px; color: var(--text-3); }
+.files-queue-list { display: flex; flex-direction: column; gap: 4px; }
+
+.files-transfer {
+  display: grid; grid-template-columns: 18px minmax(150px, 1fr) minmax(110px, 190px) 90px auto;
+  align-items: center; gap: 10px;
+  padding: 7px 10px; border-radius: 8px; border-bottom: 1px solid var(--border);
+}
+.files-transfer:hover { background: var(--hover); }
+.files-transfer-dir { color: var(--text-2); font-size: 13px; text-align: center; }
+.files-transfer-info { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.files-transfer-name {
+  color: var(--text); font-size: 13px; font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.files-progress {
+  position: relative; height: 4px; border-radius: 3px;
+  background: var(--hover); overflow: hidden;
+}
+.files-progress-fill {
+  display: block; height: 100%; width: 0;
+  border-radius: 3px; background: var(--accent);
+  transition: width .15s linear;
+}
+.files-transfer[data-status="done"] .files-progress-fill { background: var(--text-3); }
+.files-transfer[data-status="error"] .files-progress-fill,
+.files-transfer[data-status="canceled"] .files-progress-fill { background: var(--danger); }
+.files-transfer-size {
+  color: var(--text-2); font-size: 12px;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.files-transfer-status { color: var(--text-2); font-size: 12px; white-space: nowrap; }
+.files-transfer[data-status="error"] .files-transfer-status { color: var(--danger); }
+.files-transfer[data-status="done"] .files-transfer-status,
+.files-transfer[data-status="canceled"] .files-transfer-status { color: var(--text-3); }
+.files-transfer-cancel { width: 24px; height: 24px; font-size: 16px; line-height: 1; }
+.files-transfer-error { grid-column: 1 / -1; color: var(--danger); font-size: 12px; }

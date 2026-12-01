@@ -242,11 +242,17 @@
           <button class="chip" data-action="files-toggle-hidden" aria-pressed="false" title="Показывать скрытые файлы">Скрытые</button>
           <div class="spacer"></div>
           <button class="btn ghost" data-action="files-mkdir" disabled title="Появится вместе с операциями каталогов">Новая папка</button>
-          <button class="btn primary" data-action="files-upload" disabled title="Появится вместе с трансферами">Загрузить</button>
-          <button class="btn" data-action="files-download" disabled title="Появится вместе с трансферами">Скачать</button>
+          <button class="btn primary" data-action="files-upload" disabled title="Сначала подключитесь к серверу">Загрузить</button>
+          <button class="btn" data-action="files-download" disabled title="Выберите файл для скачивания">Скачать</button>
         </div>
         <div class="files-body" id="files-body"></div>
-        <div class="files-queue" id="files-queue">Очередь появится вместе с трансферами</div>
+        <div class="files-queue" id="files-queue">
+          <div class="files-queue-head">
+            <h3>Трансферы</h3>
+            <button class="btn ghost" data-action="files-transfer-clear" id="files-queue-clear" disabled>Очистить завершённые</button>
+          </div>
+          <div class="files-queue-list" id="files-queue-list"></div>
+        </div>
       </section>
 
       <!-- Настройки -->
@@ -450,6 +456,7 @@
   <script src="servers.js"></script>
   <script src="settings.js"></script>
   <script src="snippets.js"></script>
+  <script src="files-transfer.js"></script>
   <script src="files.js"></script>
   <script src="autocomplete.js"></script>
   <script src="terminal.js"></script>
