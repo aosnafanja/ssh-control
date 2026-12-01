@@ -199,15 +199,17 @@ SSH во встроенном терминале. Для работы с фай�
 ### 6.1. Слои и новые файлы
 
 ```
-main/services/sftp.js        ssh2-сессии, трансферы, hostVerifier-обвязка (требует ssh2)
-main/services/knownHosts.js  парсер/матчер/сериализатор known_hosts (чистые функции)
-main/services/sftpPath.js    posix-пути, сортировка, формат размера/прав/даты, isHidden (чистые)
-main/services/sftpQueue.js   редуктор очереди трансферов (чистая функция)
-main/main.js                 registerIpc(): + sftp-каналы (тонкие делегаты)
-main/preload.js              window.api: + sftp-методы (прокси без логики)
-renderer/files.js            рендер секции «Файлы», обработчики, события (≤700 строк)
-renderer/index.html          + <section id="view-files"> + <script src="files.js">
-renderer/styles.css          + классы таблицы/тулбара/очереди (при риске >700 строк — renderer/files.css)
+main/services/sftp.js         ssh2-сессии, hostVerifier-обвязка, операции каталогов (требует ssh2)
+main/services/sftpAuth.js     сервер из storage и auth-материал подключения (#51)
+main/services/sftpTransfer.js трансферы: fastGet/fastPut, прогресс, отмена (#53)
+main/services/knownHosts.js   парсер/матчер/сериализатор known_hosts (чистые функции)
+main/services/sftpPath.js     posix-пути, сортировка, формат размера/прав/даты, isHidden (чистые)
+main/services/sftpQueue.js    редуктор очереди трансферов (чистая функция)
+main/main.js                  registerIpc(): + sftp-каналы (тонкие делегаты)
+main/preload.js               window.api: + sftp-методы (прокси без логики)
+renderer/files.js             рендер секции «Файлы», обработчики, события (≤700 строк)
+renderer/index.html           + <section id="view-files"> + <script src="files.js">
+renderer/styles.css           + классы таблицы/тулбара/очереди (при риске >700 строк — renderer/files.css)
 ```
 
 `renderer/app.js` меняется точечно: пункт навигации `data-view="files"` в `render()` и
@@ -241,7 +243,7 @@ renderer/styles.css          + классы таблицы/тулбара/оче
 | Канал (invoke) | Аргументы | Возврат | Ошибки |
 |---|---|---|---|
 | `sftp:connect` | `{ serverId }` | `{ sessionId, home }` | сервер не найден / auth / host-key (см. событие) |
-| `sftp:disconnect` | `sessionId` | `true` | — |
+| `sftp:disconnect` | `sessionId` | `true`; `false` — такой сессии уже нет | — |
 | `sftp:list` | `sessionId, dir` | `{ dir, entries[] }` (отсортировано, с `hidden`, `sizeText`, `modeText`, `mtimeText`) | сессия отсутствует / SFTP-ошибка |
 | `sftp:mkdir` | `sessionId, dir, name` | `{ name }` | недопустимое имя / существует |
 | `sftp:rmdir` | `sessionId, dir, name` | `true` | не пуста / отказ прав |
@@ -380,10 +382,12 @@ ssh2 работает **в main**, поэтому весь секретный м
 
 ### 7.6. Что НЕ уходит в рендер и в логи
 
-Приватный ключ, пароль сервера, passphrase, сырой host key blob, локальные абсолютные
-пути, содержимое `data.json`. В сообщения об ошибках не подставляются пароль/passphrase/
-имя файла ключа. CSP не меняется; новых рендерных зависимостей нет (таблица — vanilla
-HTML/CSS/JS, без vendor-файлов).
+Приватный ключ (содержимое), пароль сервера, passphrase, сырой host key blob, локальные
+абсолютные пути, содержимое `data.json`. Уточнение (§7.2): **имя файла ключа и его
+basename — метаданные**, они допустимы в тексте ошибки в виде подсказки
+`ssh-add ~/.ssh/<basename>`; содержимое ключа, пароль и парольная фраза — нет. CSP не
+меняется; новых рендерных зависимостей нет (таблица — vanilla HTML/CSS/JS, без
+vendor-файлов).
 
 ---
 
@@ -510,7 +514,7 @@ HTML/CSS/JS, без vendor-файлов).
 | 2 | Host key verification | M | 1 | `main/services/knownHosts.js`, `main/services/sftp.js`, `test/known-hosts.test.js` | `hostVerifier` с блоком по умолчанию; unknown/changed/ok; accept-once/trust/reject; запись в known_hosts; юнит-тесты RED→GREEN |
 | 3 | IPC + preload | S | 1–2 | `main/main.js`, `main/preload.js` | все каналы/события из §6.3; тонкие делегаты; контракты совпадают в обоих файлах |
 | 4 | Листинг и навигация (renderer) | M | 3 | `renderer/files.js`, `renderer/index.html`, `renderer/styles.css`, `renderer/app.js` | секция «Файлы»; select сервера; листинг/навигация/сортировка/скрытые; пустые состояния; a11y; UI-чеклист §9.2 |
-| 5 | Трансферы: скачивание/загрузка + прогресс/отмена/очередь | M | 3–4 | `main/services/sftp.js`, `main/services/sftpQueue.js`, `renderer/files.js`, `renderer/styles.css`, `test/sftp-queue.test.js` | fastGet/fastPut; диалоги в main (загрузка — `multiSelections`); события прогресса; отмена; очередь FIFO; юнит-тест редуктора |
+| 5 | Трансферы: скачивание/загрузка + прогресс/отмена/очередь | M | 3–4 | `main/services/sftpTransfer.js`, `main/services/sftpQueue.js`, `renderer/files.js`, `renderer/styles.css`, `test/sftp-queue.test.js` | fastGet/fastPut; диалоги в main (загрузка — `multiSelections`); события прогресса; отмена; очередь FIFO; юнит-тест редуктора |
 | 6 | Операции с каталогами + финальный smoke/безопасность | S | 4–5 | `main/services/sftp.js`, `main/services/sftpPath.js`, `renderer/files.js`, `test/sftp-path.test.js` | mkdir/rmdir/unlink с подтверждением; валидация путей; `npm run package` + smoke; аудит секретов/логов |
 
 Задачи самодостаточны (фрагмент спеки копируется в карточку + ссылка), каждая — один PR
