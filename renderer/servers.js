@@ -29,9 +29,16 @@ function renderServers() {
 function serverCard(s) {
   const color = s.color || PALETTE[0];
   const addr = `${s.user ? s.user + '@' : ''}${s.host || '—'}${(s.port && Number(s.port) !== 22) ? ':' + s.port : ''}`;
-  const authBadge = s.authMethod === 'password'
-    ? '<span class="badge">🔒 Пароль</span>'
-    : '<span class="badge">🔑 ' + esc(keyLabel(s.keyPath)) + '</span>';
+  const unprotected = !!(state.data && state.data.unprotectedSecrets);
+  let authBadge;
+  if (s.authMethod === 'password') {
+    authBadge = s.hasPassword
+      ? '<span class="badge">🔒 Пароль</span>'
+      : '<span class="badge warn">🔒 Пароль не задан</span>';
+    if (s.hasPassword && unprotected) authBadge += '<span class="badge warn">⚠ Не защищён</span>';
+  } else {
+    authBadge = '<span class="badge">🔑 ' + esc(keyLabel(s.keyPath)) + '</span>';
+  }
   const hasAlias = !!serverHasAlias(s);
   return `
     <div class="card server-card" data-server-id="${esc(s.id)}">
@@ -86,7 +93,15 @@ function serverToAlias(server) {
 
 function serverModal(server) {
   const isEdit = !!server;
-  const s = server || { name: '', group: '', host: '', port: 22, user: '', authMethod: 'key', keyPath: '', password: '', color: PALETTE[0], notes: '', extraArgs: '' };
+  const s = server || {
+    name: '', group: '', host: '', port: 22, user: '',
+    authMethod: 'key', keyPath: '', color: PALETTE[0], notes: '', extraArgs: ''
+  };
+  // #37: пароль никогда не приходит в рендер — только признак hasPassword.
+  const hasSavedPassword = !!(isEdit && s.hasPassword);
+  const passPlaceholder = hasSavedPassword
+    ? 'Пароль сохранён — оставьте пустым, чтобы не менять'
+    : 'пароль сервера';
   const groups = [...new Set(state.data.servers.map((x) => x.group).filter(Boolean))];
 
   const m = openModal(`
@@ -117,7 +132,8 @@ function serverModal(server) {
     </div>
     <div class="field" id="s-pass-wrap" ${s.authMethod !== 'password' ? 'hidden' : ''}>
       <label>Пароль</label>
-      <input type="password" id="s-pass" value="${esc(s.password || '')}" placeholder="пароль сервера">
+      <input type="password" id="s-pass" value="" autocomplete="new-password" placeholder="${passPlaceholder}">
+      ${hasSavedPassword ? '<label class="check"><input type="checkbox" id="s-pass-delete"> Удалить сохранённый пароль</label>' : ''}
     </div>
     <div class="field">
       <label>Цвет</label>
@@ -125,6 +141,7 @@ function serverModal(server) {
     </div>
     <div class="field"><label>Доп. аргументы SSH</label><input id="s-args" value="${esc(s.extraArgs || '')}" placeholder="например, -o ServerAliveInterval=60"></div>
     <div class="field"><label>Заметки</label><textarea id="s-notes" placeholder="заметки…">${esc(s.notes || '')}</textarea></div>
+    <div class="form-error" id="s-error" role="alert"></div>
     <div class="modal-actions">
       <button class="btn" data-action="modal-close">Отмена</button>
       <button class="btn primary" id="s-submit">${isEdit ? 'Сохранить' : 'Добавить'}</button>
@@ -134,6 +151,8 @@ function serverModal(server) {
   let auth = s.authMethod === 'password' ? 'password' : 'key';
   let color = s.color || PALETTE[0];
 
+  // Смена способа входа не трогает сохранённый секрет: он живёт отдельно
+  // в main и не дублируется в полях формы (#37).
   $('#s-auth').addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return;
     auth = b.dataset.val;
@@ -147,9 +166,27 @@ function serverModal(server) {
     $$('#s-color .swatch').forEach((x) => x.classList.toggle('active', x === sw));
   });
 
+  const passDelete = $('#s-pass-delete');
+  if (passDelete) {
+    passDelete.addEventListener('change', () => {
+      const input = $('#s-pass');
+      if (!input) return;
+      input.disabled = passDelete.checked;
+      if (passDelete.checked) input.value = '';
+    });
+  }
+
   $('#s-submit').addEventListener('click', async () => {
+    const errorEl = $('#s-error');
+    const fail = (message) => {
+      if (errorEl) errorEl.textContent = message;
+      toast(message, 'error');
+    };
     const host = $('#s-host').value.trim();
-    if (!host) return toast('Введите хост', 'error');
+    if (!host) return fail('Введите хост');
+    const passwordInput = $('#s-pass');
+    const newPassword = auth === 'password' && passwordInput ? passwordInput.value : '';
+    const deleteSaved = !!(passDelete && passDelete.checked);
     const record = {
       id: s.id || 'sv_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
       name: $('#s-name').value.trim(),
@@ -159,27 +196,62 @@ function serverModal(server) {
       user: $('#s-user').value.trim(),
       authMethod: auth,
       keyPath: auth === 'key' ? $('#s-key').value : '',
-      password: auth === 'password' ? $('#s-pass').value : '',
+      hasPassword: hasSavedPassword && !deleteSaved,
       color,
       notes: $('#s-notes').value.trim(),
       extraArgs: $('#s-args').value.trim(),
       updatedAt: Date.now()
     };
+    const previousServers = state.data.servers.slice();
     if (isEdit) {
       const idx = state.data.servers.findIndex((x) => x.id === s.id);
       if (idx >= 0) state.data.servers[idx] = record;
     } else {
       state.data.servers.push(record);
     }
+    // Явное удаление секрета выполняется до save: без мастер-пароля удаление
+    // разрешено, и именно оно снимает блокировку save (#37).
+    let passwordCleared = false;
+    if (deleteSaved) {
+      try {
+        applyPasswordState(record, await bridge.clearServerPassword(record.id));
+        passwordCleared = true;
+      } catch (err) {
+        fail(err.message || 'Не удалось удалить сохранённый пароль');
+        return;
+      }
+    }
     try {
       await persist();
+    } catch (err) {
+      // Незащищённые секреты блокируют save (#37): возвращаем состояние,
+      // main уже объяснил, что делать. Удалённый явно секрет не воскрешаем.
+      state.data.servers = previousServers.map((item) =>
+        (passwordCleared && item.id === record.id ? Object.assign({}, item, { hasPassword: false }) : item));
+      fail(err.message || 'Не удалось сохранить сервер');
+      return;
+    }
+    try {
+      if (auth === 'password' && newPassword) {
+        applyPasswordState(record, await bridge.setServerPassword(record.id, newPassword));
+      }
       closeModal();
       toast(isEdit ? 'Сервер сохранён' : 'Сервер добавлен');
       render();
     } catch (err) {
-      toast(err.message || 'Ошибка', 'error');
+      // Сервер сохранён, пароль — нет: причина без секретов остаётся в форме.
+      fail(err.message || 'Не удалось сохранить пароль');
+      render();
     }
   });
+}
+
+// Результат servers:setPassword/clearPassword: пароль остаётся в main,
+// в состоянии рендера отражается только hasPassword и флаг защиты.
+function applyPasswordState(record, result) {
+  if (!record || !result) return;
+  record.hasPassword = result.hasPassword === true;
+  if (state.data) state.data.unprotectedSecrets = result.unprotectedSecrets === true;
 }
 
 function deleteServerModal(server) {
@@ -192,8 +264,15 @@ function deleteServerModal(server) {
     </div>
   `);
   $('#ds-submit').addEventListener('click', async () => {
+    const previousServers = state.data.servers;
     state.data.servers = state.data.servers.filter((x) => x.id !== server.id);
-    await persist();
+    try {
+      await persist();
+    } catch (err) {
+      state.data.servers = previousServers;
+      toast(err.message || 'Не удалось удалить сервер', 'error');
+      return;
+    }
     closeModal();
     toast('Сервер удалён');
     render();

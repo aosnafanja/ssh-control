@@ -43,8 +43,11 @@
 
 **Модель сервера** (`state.data.servers`, файл `data.json`):
 ```js
-{ id, name, group, host, port, user, authMethod: 'key'|'password', keyPath, password, color, notes, extraArgs }
+{ id, name, group, host, port, user, authMethod: 'key'|'password', keyPath, hasPassword, color, notes, extraArgs }
 ```
+Пароль сервера в `state.data`/`data.json.servers` не хранится: в рендер уходит только
+`hasPassword`, а сам секрет — в зашифрованный блок `secrets` и читается main-only API
+`storage.getServerPassword` (#37).
 **Псевдоним** (`~/.ssh/config`, Host-блок) из `sshConfig.listHosts()`:
 ```js
 { name, names, hostName, user, port, identityFile, extraCount }
