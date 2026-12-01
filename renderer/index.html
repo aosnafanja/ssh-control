@@ -54,6 +54,10 @@
           <svg viewBox="0 0 24 24" class="ico"><path d="m4 17 6-5-6-5M12 19h8"/></svg>
           <span>Терминал</span>
         </button>
+        <button class="nav-item" data-action="nav" data-view="files">
+          <svg viewBox="0 0 24 24" class="ico"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          <span>Файлы</span>
+        </button>
         <button class="nav-item" data-action="nav" data-view="settings">
           <svg viewBox="0 0 24 24" class="ico"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
           <span>Настройки</span>
@@ -209,6 +213,40 @@
         </div>
         <div class="term-tabs" id="term-tabs"></div>
         <div class="term-stage" id="term-stage"></div>
+      </section>
+
+      <!-- Файлы (SFTP, #52) -->
+      <section id="view-files" class="view hidden">
+        <header class="view-header">
+          <div>
+            <h2>Файлы</h2>
+            <p class="muted">SFTP по сохранённому серверу</p>
+          </div>
+          <div class="header-actions">
+            <select id="files-server" class="files-server" aria-label="Сервер для подключения"></select>
+            <button class="btn primary" data-action="files-toggle-connect" id="files-connect">Подключиться</button>
+            <span class="badge" id="files-status" aria-live="polite">Не подключено</span>
+          </div>
+        </header>
+        <div class="files-toolbar">
+          <div class="files-path mono" id="files-path" title="—">—</div>
+          <button class="icon-btn" data-action="files-up" title="Вверх" aria-label="Вверх">
+            <svg viewBox="0 0 24 24" class="ico"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+          </button>
+          <button class="icon-btn" data-action="files-home" title="Домой" aria-label="Домой">
+            <svg viewBox="0 0 24 24" class="ico"><path d="m3 10 9-7 9 7"/><path d="M5 10v10h14V10"/></svg>
+          </button>
+          <button class="icon-btn" data-action="files-refresh" title="Обновить" aria-label="Обновить">
+            <svg viewBox="0 0 24 24" class="ico"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+          <button class="chip" data-action="files-toggle-hidden" aria-pressed="false" title="Показывать скрытые файлы">Скрытые</button>
+          <div class="spacer"></div>
+          <button class="btn ghost" data-action="files-mkdir" disabled title="Появится вместе с операциями каталогов">Новая папка</button>
+          <button class="btn primary" data-action="files-upload" disabled title="Появится вместе с трансферами">Загрузить</button>
+          <button class="btn" data-action="files-download" disabled title="Появится вместе с трансферами">Скачать</button>
+        </div>
+        <div class="files-body" id="files-body"></div>
+        <div class="files-queue" id="files-queue">Очередь появится вместе с трансферами</div>
       </section>
 
       <!-- Настройки -->
@@ -412,6 +450,7 @@
   <script src="servers.js"></script>
   <script src="settings.js"></script>
   <script src="snippets.js"></script>
+  <script src="files.js"></script>
   <script src="autocomplete.js"></script>
   <script src="terminal.js"></script>
 </body>
