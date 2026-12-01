@@ -8,9 +8,18 @@
   const bridge = window.api;
 
   const POSIX_ROOT = '/';
-  // Управляющие символы имени файла (переводы строк и т. п.) показываем
-  // видимыми «картинками» U+2400..U+241F / U+2421, а не сырым текстом.
+  // Имена файлов и путь — недоверенный текст: C0-управляющие символы (в т. ч.
+  // переводы строк) показываем видимыми «картинками» U+2400..U+241F / U+2421,
+  // а bidi-контролы и zero-width убираем: ими подделывают отображаемое имя или
+  // путь (spoofing), реальному имени такие символы не нужны. Сравнение, выбор и
+  // запросы в main идут по исходной строке (entry.name), не по отображению.
   const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
+  const INVISIBLE_CHAR_RE = /[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+  // ipcRenderer.invoke оборачивает ошибку main в «Error invoking remote method
+  // '…':», а вложенные вызовы могут добавить «Error: » — в интерфейсе это шум,
+  // стеки и секреты через IPC не пересекают.
+  const ERROR_PREFIX_RES = [/^Error invoking remote method '[^']*':\s*/, /^Error:\s*/];
+  const MAX_ERROR_LENGTH = 300;
   const TYPE_ICONS = {
     dir: ICONS.folder,
     file: '<svg viewBox="0 0 24 24" class="ico"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></svg>',
@@ -44,18 +53,32 @@
   /* ---------- утилиты ---------- */
 
   function displayName(value) {
-    return String(value == null ? '' : value).replace(CONTROL_CHAR_RE, (ch) => {
-      const code = ch.charCodeAt(0);
-      return code === 0x7f ? '\u2421' : String.fromCharCode(0x2400 + code);
-    });
+    return String(value == null ? '' : value)
+      .replace(CONTROL_CHAR_RE, (ch) => {
+        const code = ch.charCodeAt(0);
+        return code === 0x7f ? '\u2421' : String.fromCharCode(0x2400 + code);
+      })
+      .replace(INVISIBLE_CHAR_RE, '');
   }
 
-  // ipcRenderer.invoke добавляет к ошибке main префикс «Error invoking remote
-  // method '…':» — в интерфейсе он не нужен.
-  function errorText(err) {
-    const raw = err && err.message ? String(err.message) : '';
-    const clean = raw.replace(/^Error invoking remote method '[^']*':\s*/, '');
-    return clean || 'Неизвестная ошибка';
+  // Технические префиксы invoke/Error убираем до показа пользователю; длинный
+  // текст ограничиваем, чтобы ошибка не разъезжалась по панели.
+  function humanizeError(err) {
+    let message = err && err.message ? String(err.message) : typeof err === 'string' ? err : '';
+    let stripped = true;
+    while (stripped) {
+      stripped = false;
+      for (const prefix of ERROR_PREFIX_RES) {
+        const next = message.replace(prefix, '');
+        if (next !== message) {
+          message = next;
+          stripped = true;
+        }
+      }
+    }
+    message = message.replace(/\s+/g, ' ').trim();
+    if (message.length > MAX_ERROR_LENGTH) message = message.slice(0, MAX_ERROR_LENGTH - 1) + '…';
+    return message || 'Не удалось выполнить операцию';
   }
 
   function entryType(entry) {
@@ -176,7 +199,7 @@
     const active = entry.name === filesState.selectedName;
     return `
       <div class="files-row${active ? ' active' : ''}" role="row" tabindex="0"
-           aria-selected="${active ? 'true' : 'false'}"
+           aria-current="${active ? 'true' : 'false'}"
            aria-label="${esc(typeLabel(type) + ': ' + name)}"
            data-index="${index}" data-type="${type}">
         <div class="files-cell files-name" role="cell">
@@ -221,11 +244,18 @@
 
   function render() {
     if (!state.data) return;
+    const body = $('#files-body');
+    // Перерисовка таблицы пересоздаёт строки и роняет фокус на body — тогда
+    // стрелки перестают работать (например, после входа в каталог). Запоминаем
+    // факт фокуса в таблице ДО перерисовки: при первичной отрисовке или после
+    // клика по кнопкам фокус не перехватываем.
+    const tableHadFocus = !!body && body.contains(document.activeElement);
     renderServerSelect();
     renderConnectButton();
     renderStatus();
     renderToolbar();
     renderTable();
+    if (tableHadFocus) focusTableRow();
   }
 
   function highlightSelection() {
@@ -234,8 +264,24 @@
       const entry = entries[Number(row.dataset.index)];
       const active = !!entry && entry.name === filesState.selectedName;
       row.classList.toggle('active', active);
-      row.setAttribute('aria-selected', active ? 'true' : 'false');
+      // aria-current валиден на строке таблицы, в отличие от aria-selected,
+      // который по ARIA относится к option/gridcell-модели.
+      row.setAttribute('aria-current', active ? 'true' : 'false');
     });
+  }
+
+  // Возврат фокуса после перерисовки: выбранная строка, иначе первая — чтобы
+  // клавиатурная навигация продолжалась с начала нового листинга.
+  function focusTableRow() {
+    const entries = visibleEntries();
+    if (!entries.length) return;
+    const rows = $$('#files-body .files-row[data-index]');
+    if (!rows.length) return;
+    let index = filesState.selectedName
+      ? entries.findIndex((entry) => entry.name === filesState.selectedName)
+      : -1;
+    if (index < 0) index = 0;
+    if (rows[index]) rows[index].focus();
   }
 
   /* ---------- сессия и листинг ---------- */
@@ -302,7 +348,7 @@
       filesState.home = typeof info.home === 'string' && info.home ? info.home : POSIX_ROOT;
       await openDir(filesState.home);
     } catch (err) {
-      const message = errorText(err);
+      const message = humanizeError(err);
       // Для изменённого host key причина видна в модалке-предупреждении,
       // второй тост с тем же смыслом не нужен.
       const keyChanged = !!hostKey && hostKey.status === 'changed';
@@ -323,7 +369,7 @@
     try {
       await bridge.sftpDisconnect(sessionId);
     } catch (err) {
-      toast(errorText(err), 'error');
+      toast(humanizeError(err), 'error');
       return;
     }
     // Сессию обычно сбрасывает событие sftp:session-closed; если оно не пришло
@@ -346,7 +392,7 @@
     } catch (err) {
       if (!filesState.sessionId) return;
       // Путь и прежний листинг остаются на месте (PROMPT-SFTP §8).
-      toast(errorText(err), 'error');
+      toast(humanizeError(err), 'error');
       render();
     }
   }
@@ -448,7 +494,7 @@
     try {
       await bridge.sftpHostKeyDecision(sessionId, decision);
     } catch (err) {
-      toast(errorText(err), 'error');
+      toast(humanizeError(err), 'error');
     }
   }
 
