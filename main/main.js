@@ -155,6 +155,12 @@ function registerIpc() {
   ipcMain.handle('data:save', (_e, data) => storage.save(data));
   ipcMain.handle('data:openDir', () => shell.openPath(storage.dataDir));
 
+  // ---- Server secrets (#37): в рендер отдаётся только hasPassword;
+  // сами пароли живут в main и сохраняются только зашифрованными. ----
+  ipcMain.handle('servers:setPassword', (_e, serverId, password) =>
+    storage.setServerPassword(serverId, password));
+  ipcMain.handle('servers:clearPassword', (_e, serverId) => storage.clearServerPassword(serverId));
+
   ipcMain.handle('data:exportBackup', async () => {
     const res = await dialog.showSaveDialog(mainWindow, {
       title: 'Куда сохранить резервную копию?',

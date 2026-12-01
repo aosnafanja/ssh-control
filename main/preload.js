@@ -34,6 +34,10 @@ contextBridge.exposeInMainWorld('api', {
   exportKeysBackup: (password) => ipcRenderer.invoke('keysbackup:export', password),
   changeDataDir: () => ipcRenderer.invoke('data:changeDir'),
 
+  // Server secrets (#37): пароль не возвращается, только признак hasPassword.
+  setServerPassword: (serverId, password) => ipcRenderer.invoke('servers:setPassword', serverId, password),
+  clearServerPassword: (serverId) => ipcRenderer.invoke('servers:clearPassword', serverId),
+
   // Connect
   buildCommand: (server) => ipcRenderer.invoke('connect:command', server),
   connect: (server) => ipcRenderer.invoke('connect:run', server),

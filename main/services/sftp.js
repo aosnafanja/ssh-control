@@ -13,7 +13,7 @@ const {
   formatKnownHostsLine
 } = require('./knownHosts');
 const { joinRemotePath, normalizeRemoteDir, formatEntry, sortEntries } = require('./sftpPath');
-const { resolveServer, buildAuth } = require('./sftpAuth');
+const { resolveServerAuth } = require('./sftpAuth');
 
 const DEFAULT_PORT = 22;
 const SESSION_ID_PREFIX = 'sftp_';
@@ -176,7 +176,7 @@ function mapConnectError(err, server) {
  * Упорядоченные кандидаты авторизации: connect() пробует их по одному
  * отдельным подключением, пока не сработает. Для ключа первый кандидат —
  * ssh-agent, второй — ключ из файла (PROMPT-SFTP §7.2).
- * @param {object} server данные сервера из data.json
+ * @param {object} server данные сервера без секретов
  * @param {{password?: string, agent?: string|null, privateKey?: Buffer}} [credentials]
  * @returns {Array<object>} кандидаты для buildConnectConfig()
  */
@@ -185,7 +185,9 @@ function buildAuthCandidates(server, credentials) {
   const creds = credentials || {};
 
   if (s.authMethod === 'password') {
-    const password = creds.password != null ? creds.password : s.password;
+    // Пароль приходит только из main-only API storage (#37, PROMPT-SFTP §7.2):
+    // поле password в записи сервера не читается.
+    const password = creds.password;
     if (password === undefined || password === null || password === '') {
       throw new Error('Нет пароля сервера');
     }
@@ -220,14 +222,14 @@ function nextSessionId() {
   return SESSION_ID_PREFIX + Date.now().toString(36) + seq.toString(36);
 }
 
-// Секреты для конфига подготавливаются один раз: пароль — из расшифрованного
-// хранилища, agent — из аргумента или SSH_AUTH_SOCK, ключ — читается здесь,
-// в main. Ошибка чтения ключа не фатальна, если есть агент: кандидат {agent}
-// может дать доступ без файла.
+// Секреты для конфига подготавливаются один раз: пароль — из main-only API
+// хранилища (пришёл в auth от sftpAuth), agent — из аргумента или
+// SSH_AUTH_SOCK, ключ — читается здесь, в main. Ошибка чтения ключа не
+// фатальна, если есть агент: кандидат {agent} может дать доступ без файла.
 function prepareCredentials(server, auth) {
   const provided = auth || {};
   if (server.authMethod === 'password') {
-    return { password: provided.password != null ? provided.password : server.password };
+    return { password: provided.password };
   }
   if (server.authMethod !== 'key') return {};
 
@@ -806,10 +808,11 @@ function connectServer(server, auth) {
   return connect(server, auth).finally(() => pendingConnects.delete(serverId));
 }
 
-// IPC-делегат sftp:connect: поиск сервера и auth — в sftpAuth (main.js тонкий).
+// IPC-делегат sftp:connect: поиск сервера и auth (пароль из main-only API
+// storage) — в sftpAuth; main.js остаётся тонким (#37, PROMPT-SFTP §7.2).
 function connectServerById(serverId) {
-  const server = resolveServer(serverId);
-  return connectServer(server, buildAuth(server));
+  const { server, auth } = resolveServerAuth(serverId);
+  return connectServer(server, auth);
 }
 
 function killAll() {

@@ -57,14 +57,26 @@ function toast(msg, type) {
   $('#toast-root').appendChild(el);
   setTimeout(() => el.remove(), 2600);
 }
+// #37: сервер в состоянии рендера не содержит password — только hasPassword.
+// Защита на случай старого состояния/буфера: поле вычищается и не рендерится.
+function normalizeServer(s) {
+  if (!s || typeof s !== 'object') return s;
+  const copy = Object.assign({}, s);
+  delete copy.password;
+  copy.hasPassword = copy.hasPassword === true;
+  return copy;
+}
 function normalizeData(d) {
   if (!d || typeof d !== 'object') d = {};
   return {
     version: 1,
-    servers: Array.isArray(d.servers) ? d.servers : [],
+    servers: Array.isArray(d.servers) ? d.servers.map(normalizeServer) : [],
     keyMeta: d.keyMeta && typeof d.keyMeta === 'object' ? d.keyMeta : {},
     settings: Object.assign({ theme: 'system' }, d.settings),
-    snippets: Array.isArray(d.snippets) ? d.snippets : []
+    snippets: Array.isArray(d.snippets) ? d.snippets : [],
+    // Секреты из старого plaintext data.json ещё не защищены: main держит их
+    // в памяти, блокирует save до установки мастер-пароля (#37).
+    unprotectedSecrets: d.unprotectedSecrets === true
   };
 }
 async function persist() {
@@ -113,6 +125,14 @@ async function enterApp() {
   await refreshKeys();
   await refreshAliases();
   render();
+  warnAboutUnprotectedSecrets();
+}
+
+// Пароли мигрированы из старого data.json, но записать их без шифрования
+// нельзя: показываем, что делать, и не теряем данные молча (#37).
+function warnAboutUnprotectedSecrets() {
+  if (!state.data || !state.data.unprotectedSecrets) return;
+  toast('Есть незащищённые пароли серверов — установите мастер-пароль в Настройках → Безопасность', 'error');
 }
 
 async function refreshKeys() {
@@ -397,7 +417,7 @@ document.addEventListener('click', async (e) => {
   if (action === 'theme') {
     state.data.settings.theme = actionEl.dataset.val;
     applyTheme(actionEl.dataset.val);
-    await persist();
+    await persist().catch((err) => toast(err.message || 'Ошибка', 'error'));
     renderSettings();
     return;
   }
@@ -422,7 +442,7 @@ document.addEventListener('click', (e) => {
   if (!b) return;
   state.data.settings.theme = b.dataset.val;
   applyTheme(b.dataset.val);
-  persist();
+  persist().catch((err) => toast(err.message || 'Ошибка', 'error'));
   $$('#theme-seg button').forEach((x) => x.classList.toggle('active', x === b));
 });
 
@@ -444,6 +464,7 @@ async function unlockHandler() {
     render();
     $('#unlock').classList.add('hidden');
     $('#app').classList.remove('hidden');
+    warnAboutUnprotectedSecrets();
   } else {
     $('#unlock-error').textContent = 'Неверный пароль';
     $('#unlock-password').select();

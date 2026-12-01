@@ -204,15 +204,13 @@ test('buildAuthCandidates: key — только agent или только клю
   );
 });
 
-test('buildAuthCandidates: password — один кандидат (credentials или данные сервера)', () => {
+test('buildAuthCandidates: password — только credentials, поле данных игнорируется (#37)', () => {
   assert.deepStrictEqual(
     sftp.buildAuthCandidates(server(), { password: PASSWORD }),
     [{ password: PASSWORD }]
   );
-  assert.deepStrictEqual(
-    sftp.buildAuthCandidates(server({ password: PASSWORD }), {}),
-    [{ password: PASSWORD }]
-  );
+  // Пароль из записи сервера не читается: он живёт в main-only API storage.
+  assert.throws(() => sftp.buildAuthCandidates(server({ password: PASSWORD }), {}), /Нет пароля сервера/);
   assert.throws(() => sftp.buildAuthCandidates(server(), {}), /Нет пароля сервера/);
   assert.throws(() => sftp.buildAuthCandidates(server(), { password: '' }), /Нет пароля сервера/);
 });

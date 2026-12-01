@@ -71,14 +71,15 @@ test('storage: setMasterPassword + unlock round-trip на временной п�
   assert.ok(onDisk.kdf.salt);
   assert.ok(!('data' in onDisk));
 
-  // данные ещё в памяти после установки пароля
-  assert.deepStrictEqual(storage.getData().servers, payload.servers);
+  // данные ещё в памяти после установки пароля; пароля сервера в IPC-виде нет,
+  // вместо него — вычисляемый признак hasPassword (#37)
+  assert.deepStrictEqual(storage.getData().servers, [{ host: 'example.com', hasPassword: false }]);
 
   // lock → unlock возвращает те же данные
   storage.lock();
   assert.strictEqual(storage.getData(), null);
   const unlocked = storage.unlock('test-master-password');
-  assert.deepStrictEqual(unlocked.servers, payload.servers);
+  assert.deepStrictEqual(unlocked.servers, [{ host: 'example.com', hasPassword: false }]);
 
   // неверный пароль → null
   storage.lock();

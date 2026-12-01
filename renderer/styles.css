@@ -6,6 +6,7 @@
   --accent-hover: #3b9cff;
   --accent-soft: rgba(10, 132, 255, 0.12);
   --danger: #ff3b30;
+  --danger-soft: rgba(255, 59, 48, 0.12);
   --ok: #30d158;
 
   --sidebar-bg: #f2f2f6;
@@ -26,6 +27,7 @@
 }
 
 html[data-theme="dark"] {
+  --danger-soft: rgba(255, 69, 58, 0.16);
   --ok: #30d158;
   --sidebar-bg: #1c1c1e;
   --content-bg: #161618;
@@ -46,6 +48,7 @@ html[data-theme="dark"] {
 
 @media (prefers-color-scheme: dark) {
   html[data-theme="system"] {
+    --danger-soft: rgba(255, 69, 58, 0.16);
     --ok: #30d158;
     --sidebar-bg: #1c1c1e;
     --content-bg: #161618;
@@ -252,6 +255,7 @@ body {
   background: var(--badge-bg); color: var(--text-2);
 }
 .badge.type { color: var(--accent); background: var(--accent-soft); }
+.badge.warn { color: var(--danger); background: var(--danger-soft); }
 
 .key-detail { display: none; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
 .key-card.open .key-detail { display: block; }
@@ -416,6 +420,13 @@ body {
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .form-error { color: var(--danger); font-size: 12.5px; min-height: 18px; margin-top: 8px; }
+
+/* Чекбокс подтверждения (удаление секрета, снятие шифрования) */
+.check {
+  display: inline-flex; align-items: center; gap: 8px; margin-top: 8px;
+  font-size: 13px; font-weight: 600; color: var(--text-2); cursor: pointer; user-select: none;
+}
+.check input { width: 15px; height: 15px; accent-color: var(--accent); }
 
 /* Color swatches */
 .swatches { display: flex; gap: 8px; flex-wrap: wrap; }
