@@ -12,9 +12,12 @@ const {
   keyTypeFromBlob,
   formatKnownHostsLine
 } = require('./knownHosts');
+const { joinRemotePath, normalizeRemoteDir, formatEntry, sortEntries } = require('./sftpPath');
+const { resolveServer, buildAuth } = require('./sftpAuth');
 
 const DEFAULT_PORT = 22;
 const SESSION_ID_PREFIX = 'sftp_';
+const SESSION_GONE = 'SFTP-сессия не найдена — подключитесь заново';
 const SFTP_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const SFTP_READY_TIMEOUT_MS = 20000;
 const SFTP_KEEPALIVE_INTERVAL_MS = 0;
@@ -23,6 +26,9 @@ const HOST_KEY_DECISION_TIMEOUT_MS = 60 * 1000;
 const HOST_KEY_CACHE_SEPARATOR = '\u0000';
 
 const sessions = new Map();
+// Параллельные connect к одному serverId: второй детерминированно отклоняется,
+// чтобы не закрывать сессию/соединение первой попытки (§6.2 п.4).
+const pendingConnects = new Map();
 let seq = 0;
 let eventSink = null;
 let idleSweepTimer = null;
@@ -51,6 +57,14 @@ function validateServer(server) {
   return s;
 }
 
+// Порт из данных сервера: пусто — 22, иначе только целое 1..65535. Раньше
+// `-5`/`65536`/`abc` молча превращались в 22 или проходили в ssh2.
+function normalizePort(port) {
+  const value = port === undefined || port === null || port === '' ? DEFAULT_PORT : Number(port);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error('Некорректный порт');
+  return value;
+}
+
 /**
  * Чистая сборка конфига ssh2: без сети и без файловой системы.
  * @param {{host?: string, port?: number|string, user?: string, authMethod?: string, keyPath?: string}} server
@@ -63,7 +77,7 @@ function buildConnectConfig(server, auth) {
 
   const config = {
     host: String(s.host),
-    port: Number(s.port) || DEFAULT_PORT,
+    port: normalizePort(s.port),
     username: String(s.user),
     readyTimeout: SFTP_READY_TIMEOUT_MS,
     keepaliveInterval: SFTP_KEEPALIVE_INTERVAL_MS
@@ -532,15 +546,20 @@ function openClient(config, verifyHostKey) {
     // отключаем его, дедлайн ведёт armDeadline() (см. комментарий выше).
     config.readyTimeout = 0;
 
-    // verify оборачиваем: после решения (accept/trust/reject) сервер уже
-    // ответил, взводим дедлайн заново — ждём только аутентификацию.
+    // verify оборачиваем: ssh2 допускает синхронный вердикт (known_hosts/кэш)
+    // и отложенный (verify вызывается после решения пользователя). undefined —
+    // пауза на решение: дедлайн снят и будет взведён в колбэке verify на auth.
+    // Для синхронного true/false handshake продолжается/рушится сразу — дедлайн
+    // auth возвращаем здесь (при false fail() снимет его сам).
     config.hostVerifier = (key, verify) => {
       clearDeadline();
       try {
-        return verifyHostKey(key, (permitted) => {
+        const verdict = verifyHostKey(key, (permitted) => {
           armDeadline();
           verify(permitted);
         });
+        if (verdict !== undefined) armDeadline();
+        return verdict;
       } catch {
         // Любая ошибка проверки host key — fail-closed.
         return false;
@@ -596,12 +615,14 @@ function readHome(sftp) {
  */
 async function connect(server, auth) {
   const s = validateServer(server);
+  // Порт проверяется до чтения ключа/сети: невалидные данные не должны
+  // приводить к подсказкам ssh-add вместо понятной ошибки.
+  const port = normalizePort(s.port);
   // sessionId генерируется до handshake: событие sftp:host-key и канал
   // решения ссылаются на него, а модалка может появиться до ready.
   const sessionId = nextSessionId();
   const candidates = buildAuthCandidates(s, prepareCredentials(s, auth));
   const host = String(s.host);
-  const port = Number(s.port) || DEFAULT_PORT;
   const knownHosts = readKnownHosts();
   // Решение host key кэшируется только внутри одного connect(): при
   // fallback agent→privateKey модалка не показывается дважды (#49).
@@ -742,9 +763,122 @@ function disconnect(sessionId) {
   return closeSession(session, 'closed');
 }
 
+// Операции требуют живую сессию: просроченная закрывается здесь же, а наружу
+// уходит один безопасный текст без sessionId и серверных путей.
+function requireSession(sessionId) {
+  const session = getSession(sessionId);
+  if (!session) throw new Error(SESSION_GONE);
+  return session;
+}
+
+// §6.2 п.4: повторный connect к тому же серверу закрывает предыдущую сессию.
+function disconnectServer(serverId) {
+  const id = String(serverId);
+  let closed = 0;
+  for (const session of Array.from(sessions.values())) {
+    if (session.serverId === id && closeSession(session, 'closed')) closed += 1;
+  }
+  return closed;
+}
+
+// Параллельный connect к тому же серверу отклоняется детерминированно: второй
+// запрос не подменяет и не закрывает сессию первого. Старая сессия этого
+// сервера закрывается перед подключением (§6.2 п.4).
+function connectServer(server, auth) {
+  const serverId = resolveServerId(server || {});
+  if (pendingConnects.has(serverId)) throw new Error('Подключение к серверу уже выполняется');
+  disconnectServer(serverId);
+  pendingConnects.set(serverId, true);
+  return connect(server, auth).finally(() => pendingConnects.delete(serverId));
+}
+
+// IPC-делегат sftp:connect: поиск сервера и auth — в sftpAuth (main.js тонкий).
+function connectServerById(serverId) {
+  const server = resolveServer(serverId);
+  return connectServer(server, buildAuth(server));
+}
+
 function killAll() {
   for (const session of Array.from(sessions.values())) closeSession(session, 'closed');
 }
+
+/* c8 ignore start -- сетевые SFTP-операции: ssh2 не юнитится (PROMPT-SFTP §10.2) */
+const SFTP_STATUS = { NO_SUCH_FILE: 2, PERMISSION_DENIED: 3 };
+
+// Сырой message ssh2 содержит серверные пути и текст сервера: наружу отдаём
+// только фиксированные тексты своих ошибок.
+function mapSftpError(err, fallback) {
+  const code = err && typeof err.code === 'number' ? err.code : 0;
+  if (code === SFTP_STATUS.PERMISSION_DENIED) return new Error('Отказано в доступе');
+  if (code === SFTP_STATUS.NO_SUCH_FILE) return new Error('Файл или папка не найдены');
+  return new Error(fallback);
+}
+
+function callSftp(sftp, method, args, fallback) {
+  return new Promise((resolve, reject) => {
+    sftp[method](...args, (err, result) => {
+      if (err) reject(mapSftpError(err, fallback));
+      else resolve(result);
+    });
+  });
+}
+
+// Часть серверов не присылает permissions в READDIR. Тогда тип записи
+// досчитывается lstat-ом — только для таких записей, без N+1 на весь листинг.
+async function resolveMissingTypes(sftp, dir, items, entries) {
+  for (let index = 0; index < items.length; index += 1) {
+    const attrs = items[index].attrs;
+    if (attrs && typeof attrs.mode === 'number') continue;
+    try {
+      const stat = await callSftp(sftp, 'lstat', [joinRemotePath(dir, entries[index].name)], '');
+      entries[index] = formatEntry(entries[index].name, stat);
+    } catch {
+      // lstat тоже недоступен — запись остаётся типом file по умолчанию
+    }
+  }
+}
+
+/**
+ * Листинг каталога: dir валидируется и нормализуется, записи сортируются.
+ * @param {string} sessionId
+ * @param {string} dir абсолютный posix-каталог
+ * @returns {Promise<{dir: string, entries: Array<object>}>}
+ */
+async function list(sessionId, dir) {
+  const target = normalizeRemoteDir(dir);
+  const session = requireSession(sessionId);
+  touch(sessionId);
+  const raw = await callSftp(session.sftp, 'readdir', [target], 'Не удалось прочитать папку');
+  const items = raw.filter((item) => item && typeof item.filename === 'string');
+  const entries = items.map((item) => formatEntry(item.filename, item.attrs));
+  await resolveMissingTypes(session.sftp, target, items, entries);
+  return { dir: target, entries: sortEntries(entries) };
+}
+
+async function mkdir(sessionId, dir, name) {
+  const target = joinRemotePath(dir, name);
+  const session = requireSession(sessionId);
+  touch(sessionId);
+  await callSftp(session.sftp, 'mkdir', [target], 'Не удалось создать папку');
+  return { name };
+}
+
+async function rmdir(sessionId, dir, name) {
+  const target = joinRemotePath(dir, name);
+  const session = requireSession(sessionId);
+  touch(sessionId);
+  await callSftp(session.sftp, 'rmdir', [target], 'Не удалось удалить папку');
+  return true;
+}
+
+async function unlink(sessionId, dir, name) {
+  const target = joinRemotePath(dir, name);
+  const session = requireSession(sessionId);
+  touch(sessionId);
+  await callSftp(session.sftp, 'unlink', [target], 'Не удалось удалить файл');
+  return true;
+}
+/* c8 ignore stop */
 
 module.exports = {
   setEventSink,
@@ -755,8 +889,15 @@ module.exports = {
   createHostKeyDecisionController,
   applyHostKeyDecision,
   connect,
+  connectServer,
+  connectServerById,
   disconnect,
+  disconnectServer,
   killAll,
+  list,
+  mkdir,
+  rmdir,
+  unlink,
   touch,
   getSession,
   isSessionIdle

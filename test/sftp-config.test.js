@@ -42,8 +42,33 @@ test('buildConnectConfig: парольный сервер — host/port/username
 test('buildConnectConfig: порт по умолчанию 22, явный порт сохраняется', () => {
   assert.strictEqual(sftp.buildConnectConfig(server({ port: undefined }), { password: PASSWORD }).port, 22);
   assert.strictEqual(sftp.buildConnectConfig(server({ port: '' }), { password: PASSWORD }).port, 22);
+  assert.strictEqual(sftp.buildConnectConfig(server({ port: null }), { password: PASSWORD }).port, 22);
   assert.strictEqual(sftp.buildConnectConfig(server({ port: 2222 }), { password: PASSWORD }).port, 2222);
   assert.strictEqual(sftp.buildConnectConfig(server({ port: '2200' }), { password: PASSWORD }).port, 2200);
+});
+
+test('buildConnectConfig: корректные границы порта', () => {
+  assert.strictEqual(sftp.buildConnectConfig(server({ port: 1 }), { password: PASSWORD }).port, 1);
+  assert.strictEqual(sftp.buildConnectConfig(server({ port: 65535 }), { password: PASSWORD }).port, 65535);
+  assert.strictEqual(sftp.buildConnectConfig(server({ port: '22' }), { password: PASSWORD }).port, 22);
+});
+
+test('buildConnectConfig: недопустимый порт — «Некорректный порт»', () => {
+  const invalid = [-5, 0, 65536, 200000, 'abc', '22.5', '  ', NaN, Infinity];
+  for (const port of invalid) {
+    assert.throws(
+      () => sftp.buildConnectConfig(server({ port }), { password: PASSWORD }),
+      /Некорректный порт/,
+      `порт ${String(port)} должен быть отклонён`
+    );
+  }
+});
+
+test('connect: недопустимый порт отклоняется до сети', async () => {
+  await assert.rejects(
+    sftp.connect(server({ port: -1 }), { password: PASSWORD, agent: null }),
+    /Некорректный порт/
+  );
 });
 
 test('buildConnectConfig: key + agent — приоритет агента над privateKey', () => {

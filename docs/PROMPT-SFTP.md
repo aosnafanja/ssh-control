@@ -199,15 +199,17 @@ SSH во встроенном терминале. Для работы с фай�
 ### 6.1. Слои и новые файлы
 
 ```
-main/services/sftp.js        ssh2-сессии, трансферы, hostVerifier-обвязка (требует ssh2)
-main/services/knownHosts.js  парсер/матчер/сериализатор known_hosts (чистые функции)
-main/services/sftpPath.js    posix-пути, сортировка, формат размера/прав/даты, isHidden (чистые)
-main/services/sftpQueue.js   редуктор очереди трансферов (чистая функция)
-main/main.js                 registerIpc(): + sftp-каналы (тонкие делегаты)
-main/preload.js              window.api: + sftp-методы (прокси без логики)
-renderer/files.js            рендер секции «Файлы», обработчики, события (≤700 строк)
-renderer/index.html          + <section id="view-files"> + <script src="files.js">
-renderer/styles.css          + классы таблицы/тулбара/очереди (при риске >700 строк — renderer/files.css)
+main/services/sftp.js         ssh2-сессии, hostVerifier-обвязка, операции каталогов (требует ssh2)
+main/services/sftpAuth.js     сервер из storage и auth-материал подключения (#51)
+main/services/sftpTransfer.js трансферы: fastGet/fastPut, прогресс, отмена (#53)
+main/services/knownHosts.js   парсер/матчер/сериализатор known_hosts (чистые функции)
+main/services/sftpPath.js     posix-пути, сортировка, формат размера/прав/даты, isHidden (чистые)
+main/services/sftpQueue.js    редуктор очереди трансферов (чистая функция)
+main/main.js                  registerIpc(): + sftp-каналы (тонкие делегаты)
+main/preload.js               window.api: + sftp-методы (прокси без логики)
+renderer/files.js             рендер секции «Файлы», обработчики, события (≤700 строк)
+renderer/index.html           + <section id="view-files"> + <script src="files.js">
+renderer/styles.css           + классы таблицы/тулбара/очереди (при риске >700 строк — renderer/files.css)
 ```
 
 `renderer/app.js` меняется точечно: пункт навигации `data-view="files"` в `render()` и
@@ -221,10 +223,14 @@ renderer/styles.css          + классы таблицы/тулбара/оче
    `knownHosts`, по `ready` открывает `client.sftp()` и возвращает `{ sessionId, home }`.
 2. Сессия хранится в `Map<sessionId, { client, sftp, serverId, connectedAt, lastAt }>`.
    `sessionId` генерируется в main (`safeId`-подобный).
-3. Idle-таймаут: сессия без активности > `SFTP_IDLE_TIMEOUT_MS` (предлагаем 5 мин) —
+3. Idle-таймаут: сессия без активности > `SFTP_IDLE_TIMEOUT_MS` (принято 5 мин) —
    закрывается; **активный трансфер обновляет `lastAt`** (idle не рвёт передачу);
-   `keepaliveInterval` по умолчанию 0 (не шлём keepalive), `readyTimeout`
-   по умолчанию 20 с (дефолт ssh2). Точные значения — открытый вопрос §13.
+   `keepaliveInterval` 0 (не шлём keepalive). Дедлайн `readyTimeout` (20 с, решение
+   владельца §13) — **двухфазный** (реализовано в #49–#51): внутренний таймер ssh2
+   отключается (`readyTimeout: 0` в `openClient`), 20 с даётся на ответ сервера до
+   host key, затем таймер снимается на паузу решения пользователя (до 60 с), и после
+   решения снова 20 с на аутентификацию. `buildConnectConfig` по-прежнему возвращает
+   контрактные 20 с — это контракт, а не рабочий таймер.
 4. Закрытие: `sftp:disconnect`, повторный connect (закрыть старую), `app.quit`/закрытие
    окна → закрыть все сессии и отменить активные трансферы (аналог `terminal.killAll()`).
 
@@ -237,7 +243,7 @@ renderer/styles.css          + классы таблицы/тулбара/оче
 | Канал (invoke) | Аргументы | Возврат | Ошибки |
 |---|---|---|---|
 | `sftp:connect` | `{ serverId }` | `{ sessionId, home }` | сервер не найден / auth / host-key (см. событие) |
-| `sftp:disconnect` | `sessionId` | `true` | — |
+| `sftp:disconnect` | `sessionId` | `true`; `false` — такой сессии уже нет | — |
 | `sftp:list` | `sessionId, dir` | `{ dir, entries[] }` (отсортировано, с `hidden`, `sizeText`, `modeText`, `mtimeText`) | сессия отсутствует / SFTP-ошибка |
 | `sftp:mkdir` | `sessionId, dir, name` | `{ name }` | недопустимое имя / существует |
 | `sftp:rmdir` | `sessionId, dir, name` | `true` | не пуста / отказ прав |
@@ -255,10 +261,13 @@ renderer/styles.css          + классы таблицы/тулбара/оче
 | `sftp:transfer-done` | `(transferId, status, errorMessage?)` — `ok`/`error`/`canceled` |
 | `sftp:session-closed` | `(sessionId, reason)` |
 | `sftp:host-key` | `(sessionId, { fingerprint, keyType, host, status })` — `unknown`/`changed`; рендер показывает модалку |
+| `sftp:host-key-warning` | `(sessionId, { code: 'known-hosts-write-failed', host })` — запись trust в `known_hosts` не удалась, соединение продолжается (#50) |
 
-Ответ на host key рендер шлёт отдельным каналом `sftp:host-key-decision`
-`(sessionId, decision)` — `accept-once` | `trust` | `reject`. Сам отпечаток/ключ —
-метаданные, не секрет.
+Ответ на host key рендер шлёт **отдельным invoke-каналом** `sftp:host-key-decision`
+`(sessionId, decision)` — `accept-once` | `trust` | `reject`; возврат `true` — решение
+применено, `false` — ожидающего/просроченного решения нет. В `preload.js` это
+`sftpHostKeyDecision(sessionId, decision)`, в `registerIpc()` — `ipcMain.handle`.
+Сам отпечаток/ключ — метаданные, не секрет.
 
 ### 6.4. Состояние и данные
 
@@ -303,6 +312,19 @@ ssh2 по умолчанию **авто-принимает** host key, если 
    `~/.ssh` + rename), права файла не теряются, дубликат строки не добавляется. Если
    запись не удалась — соединение всё равно продолжается (accept-once), пользователь
    получает предупреждение (не блокируем работу из-за прав на `known_hosts`).
+
+Оговорки реализации (#50/#51):
+
+- **TOCTOU:** атомарность записи `known_hosts` (temp-файл в том же каталоге + rename)
+  гарантируется только **в пределах приложения**. Файл не блокируется, взаимного
+  эксклюзива между процессами нет: параллельный писатель OpenSSH (`ssh`,
+  `ssh-keyscan` в другом окне) теоретически может потерять строку. Для v1 это принято.
+- **`@revoked`/`@cert-authority`:** строки с маркерами парсер не разбирает, поэтому
+  такой хост считается неизвестным. Семантика «заблокировать без accept» для
+  `@revoked` — в #52 (модалка без кнопки принятия); в v1 приложение отзыв не
+  обрабатывает.
+- **Записи known_hosts по IP:** ключ пишется и ищется ровно по строке хоста из данных
+  сервера (IP или hostname), без сопоставления DNS-алиасов — известное ограничение v1.
 
 Безопасный дефолт: **неизвестный ключ — блок до явного решения; изменённый ключ — блок
 без «принять»**. Запись в `known_hosts` — только явным «доверять».
@@ -360,10 +382,12 @@ ssh2 работает **в main**, поэтому весь секретный м
 
 ### 7.6. Что НЕ уходит в рендер и в логи
 
-Приватный ключ, пароль сервера, passphrase, сырой host key blob, локальные абсолютные
-пути, содержимое `data.json`. В сообщения об ошибках не подставляются пароль/passphrase/
-имя файла ключа. CSP не меняется; новых рендерных зависимостей нет (таблица — vanilla
-HTML/CSS/JS, без vendor-файлов).
+Приватный ключ (содержимое), пароль сервера, passphrase, сырой host key blob, локальные
+абсолютные пути, содержимое `data.json`. Уточнение (§7.2): **имя файла ключа и его
+basename — метаданные**, они допустимы в тексте ошибки в виде подсказки
+`ssh-add ~/.ssh/<basename>`; содержимое ключа, пароль и парольная фраза — нет. CSP не
+меняется; новых рендерных зависимостей нет (таблица — vanilla HTML/CSS/JS, без
+vendor-файлов).
 
 ---
 
@@ -490,7 +514,7 @@ HTML/CSS/JS, без vendor-файлов).
 | 2 | Host key verification | M | 1 | `main/services/knownHosts.js`, `main/services/sftp.js`, `test/known-hosts.test.js` | `hostVerifier` с блоком по умолчанию; unknown/changed/ok; accept-once/trust/reject; запись в known_hosts; юнит-тесты RED→GREEN |
 | 3 | IPC + preload | S | 1–2 | `main/main.js`, `main/preload.js` | все каналы/события из §6.3; тонкие делегаты; контракты совпадают в обоих файлах |
 | 4 | Листинг и навигация (renderer) | M | 3 | `renderer/files.js`, `renderer/index.html`, `renderer/styles.css`, `renderer/app.js` | секция «Файлы»; select сервера; листинг/навигация/сортировка/скрытые; пустые состояния; a11y; UI-чеклист §9.2 |
-| 5 | Трансферы: скачивание/загрузка + прогресс/отмена/очередь | M | 3–4 | `main/services/sftp.js`, `main/services/sftpQueue.js`, `renderer/files.js`, `renderer/styles.css`, `test/sftp-queue.test.js` | fastGet/fastPut; диалоги в main (загрузка — `multiSelections`); события прогресса; отмена; очередь FIFO; юнит-тест редуктора |
+| 5 | Трансферы: скачивание/загрузка + прогресс/отмена/очередь | M | 3–4 | `main/services/sftpTransfer.js`, `main/services/sftpQueue.js`, `renderer/files.js`, `renderer/styles.css`, `test/sftp-queue.test.js` | fastGet/fastPut; диалоги в main (загрузка — `multiSelections`); события прогресса; отмена; очередь FIFO; юнит-тест редуктора |
 | 6 | Операции с каталогами + финальный smoke/безопасность | S | 4–5 | `main/services/sftp.js`, `main/services/sftpPath.js`, `renderer/files.js`, `test/sftp-path.test.js` | mkdir/rmdir/unlink с подтверждением; валидация путей; `npm run package` + smoke; аудит секретов/логов |
 
 Задачи самодостаточны (фрагмент спеки копируется в карточку + ссылка), каждая — один PR
