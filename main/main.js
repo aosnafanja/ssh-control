@@ -10,9 +10,17 @@ const connect = require('./services/connect');
 const sshConfig = require('./services/sshConfig');
 const terminal = require('./services/terminal');
 const sftp = require('./services/sftp');
+const sftpTransfer = require('./services/sftpTransfer');
 const keysBackup = require('./services/keysBackup');
 
 let mainWindow = null;
+
+// События сервисов идут в созданное окно; проверка isDestroyed обязательна —
+// событие может прийти на закрывающемся окне (host key, session-closed,
+// прогресс/завершение трансфера).
+function sendToRenderer(channel, ...args) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, ...args);
+}
 
 // Дефолтное меню Electron вешает ⌘W на «Close Window». Оно нужно встроенному
 // терминалу для закрытия активной split-панели (renderer/terminal.js), поэтому
@@ -84,6 +92,8 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   mainWindow.on('closed', () => {
     terminal.killAll();
+    // Трансферы отменяются до закрытия сессий: так удаляются частичные файлы.
+    sftpTransfer.killAll();
     sftp.killAll();
     mainWindow = null;
   });
@@ -94,11 +104,9 @@ app.whenReady().then(() => {
   buildAppMenu();
   registerIpc();
   createWindow();
-  // События SFTP идут в созданное окно; проверка isDestroyed обязательна —
-  // событие может прийти на закрывающемся окне (host key, session-closed).
-  sftp.setEventSink((channel, ...args) => {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, ...args);
-  });
+  // События SFTP и трансферов идут в созданное окно (sendToRenderer).
+  sftp.setEventSink(sendToRenderer);
+  sftpTransfer.setEventSink(sendToRenderer);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -107,6 +115,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   terminal.killAll();
+  sftpTransfer.killAll();
   sftp.killAll();
 });
 
@@ -205,6 +214,10 @@ function registerIpc() {
   ipcMain.handle('sftp:mkdir', (_e, sessionId, dir, name) => sftp.mkdir(sessionId, dir, name));
   ipcMain.handle('sftp:rmdir', (_e, sessionId, dir, name) => sftp.rmdir(sessionId, dir, name));
   ipcMain.handle('sftp:unlink', (_e, sessionId, dir, name) => sftp.unlink(sessionId, dir, name));
+  ipcMain.handle('sftp:upload', (_e, sessionId, dir) => sftpTransfer.upload(sessionId, dir, mainWindow));
+  ipcMain.handle('sftp:download', (_e, sessionId, dir, name) =>
+    sftpTransfer.download(sessionId, dir, name, mainWindow));
+  ipcMain.handle('sftp:cancel', (_e, transferId) => sftpTransfer.cancel(transferId));
   ipcMain.handle('sftp:host-key-decision', (_e, sessionId, decision) =>
     sftp.applyHostKeyDecision(sessionId, decision));
 
